@@ -1,5 +1,7 @@
 /* 9:14 — The First Hour
-   Simulation-first, bilingual (EN/FR), phone-first. No questionnaire, no backend. */
+   Two games, bilingual (EN/FR), phone-first. No form, no backend, nothing stored.
+   Game #1: malicious attachment, first-hour triage (branching, 5 decisions, meters).
+   Game #2: compromised treasurer email, hands-on desk (facts only, writing on paper). */
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -18,65 +20,37 @@ if (!lang || !CONTENT[lang]) {
 }
 
 const c = () => CONTENT[lang];
-
-const state = {
-  scenarioId: null,
-  mode: "player",
-  screen: "inbox",
-  ransomAction: null,
-  laptopAction: null,
-  containActions: [],
-  contacts: [],
-  log: { name: "", time: "", description: "", affected: "" },
-  message: "",
-  logResult: null,
-  desk: {
-    modal: null,
-    doc: null,
-    done: [],
-    flags: {},
-    path: [],
-    error: null,
-  },
-};
-
-const DESK_ACTIONS = {
-  open_mail: { points: 10, flag: "mail", label: "mail" },
-  open_email: { points: 10, flag: "email", label: "openEmail" },
-  report_email: { points: 10, flag: "reported", label: "reportIt" },
-  click_link: { points: -15, flag: "clicked", label: "openInvoice" },
-  delete_email: { points: -5, flag: "deleted", label: "deleteIt" },
-  disconnect: { points: 10, flag: "disconnect", label: "containDisconnect" },
-  pay_ransom: { points: -20, flag: "pay", label: "ransomPay" },
-  restart: { points: -10, flag: "restart", label: "ransomRestart" },
-  call_it: { points: 10, flag: "call_it", label: "contactIT" },
-  call_circl: { points: 10, flag: "call_circl", label: "contactCIRCL" },
-  call_cnpd: { points: 5, flag: "call_cnpd", label: "contactCNPD" },
-  call_bank: { points: 5, flag: "call_bank", label: "contactBank" },
-  call_police: { points: 5, flag: "call_police", label: "contactPolice" },
-  log: { points: 20, flag: "log", label: "saveLog" },
-  message: { points: 20, flag: "message", label: "sendMessage" },
-  false_message: { points: -10, flag: "false_message", label: "falseMessage" },
-};
-
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
+const state = {
+  mode: "player",
+  game: null,
+  g1: { phase: "intro", i: 0, answers: [] },
+  g2: { started: false, modal: null, task: "a", picked: [], checked: false, revealed: {}, seen: {} },
+};
+
 let routeKey = null;
+let ticker = null;
 
 /* ---------- Routing ---------- */
 
+const GAME_ALIASES = {
+  game1: "game1",
+  game2: "game2",
+  phishing: "game1",
+  laptop: "game2",
+  log: "game2",
+};
+
 function readRoute() {
-  const raw = location.hash.replace(/^#\/?/, "");
-  const parts = raw.split("/").filter(Boolean);
+  const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   if (!parts.length) return { name: "home" };
   if (parts[0] === "demo") return { name: "demo" };
-  if (parts[0] === "group") return { name: "group" };
-  if (parts[0] === "log") return { name: "log" };
-  if (parts[0] === "presenter" && parts[1]) {
-    return { name: "scenario", mode: "presenter", id: parts[1] };
+  if (parts[0] === "presenter" && parts[1] && GAME_ALIASES[parts[1]]) {
+    return { name: "game", id: GAME_ALIASES[parts[1]], mode: "presenter" };
   }
-  if ((parts[0] === "phishing" || parts[0] === "laptop") && parts.length === 1) {
-    return { name: "scenario", mode: "player", id: parts[0] };
+  if (GAME_ALIASES[parts[0]] && parts.length === 1) {
+    return { name: "game", id: GAME_ALIASES[parts[0]], mode: "player" };
   }
   return { name: "home" };
 }
@@ -90,25 +64,11 @@ function navigate(path = "") {
   location.hash = target;
 }
 
-/* ---------- State ---------- */
-
-function resetScenario(id, mode) {
-  state.scenarioId = id;
+function resetGame(id, mode) {
+  state.game = id;
   state.mode = mode;
-  state.screen = id === "phishing" ? "desk" : "device";
-  state.ransomAction = null;
-  state.laptopAction = null;
-  state.containActions = [];
-  state.contacts = [];
-  state.log = { name: "", time: "", description: "", affected: "" };
-  state.message = "";
-  state.logResult = null;
-  state.desk = { modal: null, doc: null, done: [], flags: {}, path: [], error: null };
-}
-
-function resetLog() {
-  state.log = { name: "", time: "", description: "", affected: "" };
-  state.logResult = null;
+  state.g1 = { phase: "intro", i: 0, answers: [] };
+  state.g2 = { started: false, modal: null, task: "a", picked: [], checked: false, revealed: {}, seen: {} };
 }
 
 /* ---------- Chrome ---------- */
@@ -119,8 +79,8 @@ function syncChrome() {
   const map = {
     "#brand-sub": ui.brandSubtitle,
     "#nav-home": ui.navHome,
-    "#nav-group": ui.navGroup,
-    "#nav-individual": ui.navIndividual,
+    "#nav-game1": ui.navGame1,
+    "#nav-game2": ui.navGame2,
     "#footer-text": ui.footer,
   };
   Object.entries(map).forEach(([selector, text]) => {
@@ -136,73 +96,36 @@ function syncChrome() {
 
 /* ---------- Shared UI ---------- */
 
-function cueBlock(key) {
-  if (state.mode !== "presenter") return "";
-  const sim = c().sim;
-  if (!sim[key]) return "";
-  return `<div class="cue"><strong>${sim.presenterCue}</strong> ${esc(sim[key])}</div>`;
+function cueBlock(text) {
+  if (state.mode !== "presenter" || !text) return "";
+  return `<div class="cue"><strong>${esc(c().common.cueLabel)}</strong> ${esc(text)}</div>`;
 }
 
 function modeBadge() {
-  const sim = c().sim;
+  const common = c().common;
   return `<span class="badge ${state.mode === "presenter" ? "presenter" : ""}">${
-    state.mode === "presenter" ? sim.presenter : sim.player
+    state.mode === "presenter" ? common.presenterBadge : common.playerBadge
   }</span>`;
 }
 
-function initials(name) {
-  return name
-    .split(/\s+/)
-    .map((word) => word[0])
-    .join("")
-    .slice(0, 2)
-    .toUpperCase();
+function gameLabel() {
+  return state.game === "game2" ? c().g2 : c().g1;
 }
 
-function logFields(prefix) {
-  const ui = c().ui;
+function gameButtons(id) {
   return `
-    <div class="form-grid">
-      <div class="field">
-        <label for="${prefix}-name">${ui.nameLabel} <span class="hint">${ui.nameHint}</span></label>
-        <input id="${prefix}-name" type="text" maxlength="120" value="${esc(state.log.name)}"
-          placeholder="${esc(ui.namePlaceholder)}" />
-      </div>
-      <div class="field">
-        <label for="${prefix}-time">${ui.timeLabel} <span class="hint">${ui.timeHint}</span></label>
-        <input id="${prefix}-time" type="text" maxlength="80" value="${esc(state.log.time)}"
-          placeholder="${esc(ui.timePlaceholder)}" />
-      </div>
-      <div class="field">
-        <label for="${prefix}-description">${ui.descriptionLabel} <span class="hint">${ui.descriptionHint}</span></label>
-        <textarea id="${prefix}-description" maxlength="1200"
-          placeholder="${esc(ui.descriptionPlaceholder)}">${esc(state.log.description)}</textarea>
-      </div>
-      <div class="field">
-        <label for="${prefix}-affected">${ui.affectedLabel} <span class="hint">${ui.affectedHint}</span></label>
-        <input id="${prefix}-affected" type="text" maxlength="200" value="${esc(state.log.affected)}"
-          placeholder="${esc(ui.affectedPlaceholder)}" />
-      </div>
+    <div class="btn-row">
+      <button class="primary" data-action="go" data-path="presenter/${id}">${c().common.presenter}</button>
+      <button class="secondary" data-action="go" data-path="${id}">${c().common.player}</button>
     </div>
   `;
-}
-
-function readLog(prefix) {
-  return {
-    name: $(`#${prefix}-name`)?.value || "",
-    time: $(`#${prefix}-time`)?.value || "",
-    description: $(`#${prefix}-description`)?.value || "",
-    affected: $(`#${prefix}-affected`)?.value || "",
-  };
 }
 
 /* ---------- Home and demo ---------- */
 
 function homeView() {
   const ui = c().ui;
-  const sim = c().sim;
-  const phishing = c().scenarios.phishing;
-  const laptop = c().scenarios.laptop;
+  const { g1, g2 } = c();
 
   return `
     <section class="hero">
@@ -214,92 +137,45 @@ function homeView() {
 
     <div class="grid">
       <article class="card">
-        <span class="tag">${sim.phishing}</span>
-        <h2>${esc(phishing.title)}</h2>
-        <p>${esc(phishing.subtitle)}</p>
-        <div class="btn-row">
-          <button class="primary" data-action="go" data-path="presenter/phishing">${sim.presenter}</button>
-          <button class="secondary" data-action="go" data-path="phishing">${sim.player}</button>
-        </div>
+        <span class="tag">${esc(g1.label)}</span>
+        <h2>${esc(g1.title)}</h2>
+        <p>${esc(g1.subtitle)}</p>
+        <p class="card-note">${esc(g1.cardNote)}</p>
+        ${gameButtons("game1")}
       </article>
 
       <article class="card">
-        <span class="tag">${sim.laptop}</span>
-        <h2>${esc(laptop.title)}</h2>
-        <p>${esc(laptop.subtitle)}</p>
-        <div class="btn-row">
-          <button class="primary" data-action="go" data-path="presenter/laptop">${sim.presenter}</button>
-          <button class="secondary" data-action="go" data-path="laptop">${sim.player}</button>
-        </div>
-      </article>
-
-      <article class="card">
-        <span class="tag warn">${sim.log}</span>
-        <h2>${ui.individualTitle}</h2>
-        <p>${ui.individualText}</p>
-        <div class="btn-row">
-          <button class="primary" data-action="go" data-path="log">${sim.start}</button>
-        </div>
+        <span class="tag good">${esc(g2.label)}</span>
+        <h2>${esc(g2.title)}</h2>
+        <p>${esc(g2.subtitle)}</p>
+        <p class="card-note">${esc(g2.cardNote)}</p>
+        ${gameButtons("game2")}
       </article>
     </div>
+
+    <p class="hint">${ui.homeNoAccount}</p>
 
     <div class="btn-row">
-      <button class="ghost" data-action="go" data-path="demo">${sim.demoTitle}</button>
-    </div>
-  `;
-}
-
-function groupView() {
-  const sim = c().sim;
-  const phishing = c().scenarios.phishing;
-  const laptop = c().scenarios.laptop;
-  return `
-    <p class="eyebrow">${c().ui.groupSelectEyebrow}</p>
-    <h1>${c().ui.groupSelectTitle}</h1>
-    <p class="lede">${c().ui.groupSelectLede}</p>
-
-    <div class="grid">
-      <article class="card">
-        <span class="tag">${sim.phishing}</span>
-        <h2>${esc(phishing.title)}</h2>
-        <p>${esc(phishing.subtitle)}</p>
-        <div class="btn-row">
-          <button class="primary" data-action="go" data-path="presenter/phishing">${sim.presenter}</button>
-          <button class="secondary" data-action="go" data-path="phishing">${sim.player}</button>
-        </div>
-      </article>
-      <article class="card">
-        <span class="tag">${sim.laptop}</span>
-        <h2>${esc(laptop.title)}</h2>
-        <p>${esc(laptop.subtitle)}</p>
-        <div class="btn-row">
-          <button class="primary" data-action="go" data-path="presenter/laptop">${sim.presenter}</button>
-          <button class="secondary" data-action="go" data-path="laptop">${sim.player}</button>
-        </div>
-      </article>
-    </div>
-
-    <div class="btn-row">
-      <button class="ghost" data-action="go" data-path="">${c().ui.backHome}</button>
+      <button class="ghost" data-action="go" data-path="demo">${ui.demoLink}</button>
     </div>
   `;
 }
 
 function demoView() {
-  const sim = c().sim;
+  const common = c().common;
+  const { g1, g2 } = c();
   const base = location.origin + location.pathname;
   const rows = [
-    ["phishing", `${sim.phishing} — ${sim.player}`],
-    ["presenter/phishing", `${sim.phishing} — ${sim.presenter}`],
-    ["laptop", `${sim.laptop} — ${sim.player}`],
-    ["presenter/laptop", `${sim.laptop} — ${sim.presenter}`],
-    ["log", sim.log],
+    ["game1", `${g1.label} — ${common.player}`],
+    ["presenter/game1", `${g1.label} — ${common.presenter}`],
+    ["game2", `${g2.label} — ${common.player}`],
+    ["presenter/game2", `${g2.label} — ${common.presenter}`],
   ];
 
   return `
-    <p class="eyebrow">${sim.demoTitle}</p>
-    <h1>${sim.demoTitle}</h1>
-    <p class="lede">${sim.demoText}</p>
+    <p class="eyebrow">${common.demoTitle}</p>
+    <h1>${common.demoTitle}</h1>
+    <p class="lede">${common.demoText}</p>
 
     <div class="demo-list">
       ${rows
@@ -311,7 +187,7 @@ function demoView() {
                 <strong>${esc(label)}</strong>
                 <code class="demo-url">${esc(url)}</code>
               </div>
-              <button class="secondary copy-btn" data-action="copy" data-copy="${esc(url)}">${sim.copy}</button>
+              <button class="secondary copy-btn" data-action="copy" data-copy="${esc(url)}">${common.copy}</button>
             </div>
           `;
         })
@@ -319,1101 +195,1084 @@ function demoView() {
     </div>
 
     <div class="btn-row">
-      <button class="ghost" data-action="go" data-path="">${sim.backHome}</button>
+      <button class="ghost" data-action="go" data-path="">${common.backHome}</button>
     </div>
   `;
 }
 
-/* ---------- Scenario A ---------- */
+/* ---------- Game #1: first-hour triage ---------- */
 
-function inboxView() {
-  const sim = c().sim;
-  const ctx = c().scenarios.phishing.context;
+function g1Meters() {
+  const meters = { privacy: 80, grant: 80, systems: 80 };
+  state.g1.answers.forEach((optionId, index) => {
+    const stage = c().g1.stages[index];
+    const option = stage && stage.options.find((item) => item.id === optionId);
+    if (!option) return;
+    Object.keys(meters).forEach((key) => {
+      meters[key] += (option.impact && option.impact[key]) || 0;
+    });
+  });
+  Object.keys(meters).forEach((key) => {
+    meters[key] = clamp(meters[key], 0, 100);
+  });
+  return meters;
+}
+
+function g1Score() {
+  return state.g1.answers.reduce((total, optionId, index) => {
+    const stage = c().g1.stages[index];
+    const option = stage && stage.options.find((item) => item.id === optionId);
+    return total + (option ? option.points : 0);
+  }, 0);
+}
+
+function bestOption(stage) {
+  return stage.options.reduce((best, option) => (option.points > best.points ? option : best), stage.options[0]);
+}
+
+function verdictClass(verdict) {
+  return verdict === "good" ? "good" : verdict === "partial" ? "partial" : "bad";
+}
+
+function metersView() {
+  const g1 = c().g1;
+  const meters = g1Meters();
   return `
-    ${cueBlock("cueInbox")}
-    <div class="phone-app">
-      <div class="app-bar">
-        <span class="app-title">${sim.mail}</span>
-        <span class="app-sub">${sim.inbox}</span>
-      </div>
-      <div class="search-bar">${sim.search}</div>
-      <div class="mail-list">
-        <button class="mail-row unread" data-action="open-email">
-          <span class="avatar">BL</span>
-          <span class="mail-row-text">
-            <strong>${esc(ctx.from)}</strong>
-            <span>${esc(ctx.subject)}</span>
-            <span class="preview">${esc(ctx.body.slice(0, 64))}…</span>
-          </span>
-          <span class="mail-time">09:14</span>
-        </button>
-        <div class="mail-row">
-          <span class="avatar soft">NL</span>
-          <span class="mail-row-text">
-            <strong>${esc(sim.newsletter)}</strong>
-            <span>${esc(sim.newsletterSubject)}</span>
-            <span class="preview">Our monthly update…</span>
-          </span>
-          <span class="mail-time">08:02</span>
+    <div class="meters" aria-label="${esc(g1.introHowTitle)}">
+      ${g1.meters
+        .map((meter) => {
+          const value = meters[meter.id];
+          const level = value < 40 ? "low" : value < 70 ? "mid" : "high";
+          return `
+            <div class="meter ${level}">
+              <span>${esc(meter.label)}</span>
+              <strong>${value}<small>/100</small></strong>
+              <div class="meter-bar"><i data-meter-fill="${value}"></i></div>
+            </div>
+          `;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
+function g1IntroView() {
+  const g1 = c().g1;
+  return `
+    <div class="meta">
+      ${modeBadge()}
+      <span>${esc(g1.label)} · ${esc(g1.subtitle)}</span>
+    </div>
+
+    <p class="eyebrow">${esc(g1.label)}</p>
+    <h1>${esc(g1.title)}</h1>
+
+    <div class="scenario-context">
+      <p class="eyebrow">${esc(g1.introTitle)}</p>
+      <p>${g1.introBody}</p>
+    </div>
+
+    <h2>${esc(g1.introHowTitle)}</h2>
+    <ul class="summary-list">
+      ${g1.introHow.map((item) => `<li><span>${esc(item)}</span></li>`).join("")}
+    </ul>
+
+    <p class="hint">${g1.introNote}</p>
+
+    <div class="btn-row">
+      <button class="primary" data-action="g1-start">${esc(g1.start)}</button>
+      <button class="ghost" data-action="go" data-path="">${c().common.backHome}</button>
+    </div>
+  `;
+}
+
+function g1SceneHead(stage) {
+  return `
+    <div class="scene-head">
+      <strong>${esc(stage.frame.title)}</strong>
+      <span>${esc(stage.frame.sub)}</span>
+    </div>
+  `;
+}
+
+function hot(stage, id, x, y, cls = "") {
+  const option = stage.options.find((item) => item.id === id);
+  if (!option) return "";
+  const chosenId = state.g1.answers[state.g1.i];
+  const best = bestOption(stage);
+  const chosen = Boolean(chosenId);
+  let stateCls = "";
+  let mark = "";
+  if (chosen) {
+    if (option.id === best.id) {
+      stateCls = "correct";
+      mark = "✓";
+    } else if (option.id === chosenId) {
+      stateCls = "wrong";
+      mark = "✗";
+    }
+  }
+  return `
+    <button class="hot ${cls} ${stateCls}" style="--x:${x}%; --y:${y}%"
+      data-action="g1-choose" data-id="${option.id}" ${chosen ? "disabled" : ""}>
+      <span class="hot-icon" aria-hidden="true">${option.icon}</span>
+      <span class="hot-label">${esc(option.short)}<small>${esc(option.where)}</small></span>
+      ${option.preview ? `<span class="hot-preview">${esc(option.preview)}</span>` : ""}
+      ${mark ? `<span class="hot-mark" aria-hidden="true">${mark}</span>` : ""}
+    </button>
+  `;
+}
+
+function miniMail(stage) {
+  return `
+    <div class="mini mini-mail">
+      <div class="mini-deco" aria-hidden="true">
+        <div class="mini-wall">
+          <span class="mini-clock">${esc(stage.clock)}</span>
+          <span class="mini-poster"><b>🛡️</b><em>9:14</em></span>
         </div>
-        <div class="mail-row">
-          <span class="avatar soft">JD</span>
-          <span class="mail-row-text">
-            <strong>${esc(sim.colleagueName)}</strong>
-            <span>${esc(sim.colleagueSubject)}</span>
-            <span class="preview">Thanks, I will send the file…</span>
-          </span>
-          <span class="mail-time">Yesterday</span>
+        <div class="mini-surface"></div>
+        <div class="mini-laptop">
+          <div class="mini-screen">
+            <div class="mock-window">
+              <div class="mock-bar"><i></i><i></i><i></i><span>${esc(stage.frame.title)}</span></div>
+              <div class="mock-mail">
+                <span class="mock-from">${esc(stage.frame.title)}</span>
+                <span class="mock-line"></span>
+                <span class="mock-line short"></span>
+                <span class="mock-line"></span>
+                <span class="mock-line short"></span>
+                <span class="mock-line"></span>
+              </div>
+              <div class="mock-toolbar"><b></b><b></b><b></b></div>
+            </div>
+            <div class="mock-files">
+              <b class="mock-drive">S:\</b>
+              <span>Rapport_2025.pdf<em>.locked</em></span>
+              <span>Budget_2026.xlsx<em>.locked</em></span>
+              <span>Bénéficiaires.csv<em>.locked</em></span>
+              <span>Photos_2026.zip<em>.locked</em></span>
+              <span class="done">Compte_rendu.docx</span>
+              <span class="done">Statuts_ASBL.pdf</span>
+              <span class="done">Photos_AG_2025</span>
+            </div>
+          </div>
+          <div class="mini-base"></div>
         </div>
+        <div class="mini-keyboard"></div>
+        <span class="mini-mug">☕</span>
+      </div>
+      <div class="mini-objects">
+        ${hot(stage, "a", 86, 68)}
+        ${hot(stage, "b", 20, 46)}
+        ${hot(stage, "c", 40, 18)}
+        ${hot(stage, "d", 34, 64)}
       </div>
     </div>
-    <p class="hint">${sim.tapEmail}</p>
   `;
 }
 
-function emailView() {
-  const sim = c().sim;
-  const ctx = c().scenarios.phishing.context;
+function miniRansom(stage) {
   return `
-    ${cueBlock("cueEmail")}
-    <div class="phone-app">
-      <div class="app-bar">
-        <button class="icon-btn" data-action="screen" data-screen="inbox" aria-label="Back">‹</button>
-        <span class="app-title">${sim.mail}</span>
-      </div>
-      <div class="mail-detail-head">
-        <span class="avatar">BL</span>
-        <div>
-          <strong>${esc(ctx.from)}</strong>
-          <span>to me</span>
+    <div class="mini mini-ransom">
+      <div class="mini-deco" aria-hidden="true">
+        <div class="mini-wall dark"><span class="mini-clock">${esc(stage.clock)}</span></div>
+        <div class="mini-surface"></div>
+        <div class="mini-laptop">
+          <div class="mini-screen ransom-screen">
+            <strong>${esc(stage.frame.title)}</strong>
+            <span class="ransom-timer">48:00:00</span>
+            <em>${esc(stage.frame.sub)}</em>
+          </div>
+          <div class="mini-base"></div>
         </div>
+        <div class="mini-router"><i></i><i></i><b></b></div>
+        <span class="mini-mug">☕</span>
       </div>
-      <h3>${esc(ctx.subject)}</h3>
-      <p>${esc(ctx.body)}</p>
-      <p class="mail-link">${esc(ctx.link)}</p>
-      <span class="attachment">${esc(ctx.attachment)}</span>
-      <div class="action-row">
-        <button class="primary" data-action="email-open">${sim.openInvoice}</button>
-        <button class="secondary" data-action="email-report">${sim.reportIt}</button>
-        <button class="ghost" data-action="email-delete">${sim.deleteIt}</button>
-      </div>
-    </div>
-  `;
-}
-
-function fakeLoginView() {
-  const sim = c().sim;
-  return `
-    ${cueBlock("cueFakeLogin")}
-    <div class="fake-login">
-      <div class="fake-login-card">
-        <p class="eyebrow">${sim.simulation || c().ui.simulation} · Banque de Luxembourg</p>
-        <h3>${c().ui.fakeLoginTitle}</h3>
-        <label>${c().ui.fakeLoginId}</label>
-        <input type="text" value="client@ngo.example" disabled />
-        <label>${c().ui.fakeLoginPassword}</label>
-        <input type="text" value="••••••••" disabled />
-        <button class="primary" type="button" disabled>${c().ui.fakeLoginButton}</button>
-        <p class="notice" style="margin-top:.9rem">${c().ui.fakeLoginNotice}</p>
+      <div class="mini-objects">
+        ${hot(stage, "a", 85, 50)}
+        ${hot(stage, "b", 50, 81)}
+        ${hot(stage, "c", 15, 78)}
+        ${hot(stage, "d", 50, 64)}
       </div>
     </div>
-    <button class="primary" data-action="to-ransom">${sim.continue}</button>
   `;
 }
 
-function reportedView() {
-  const sim = c().sim;
+function miniOffice(stage) {
   return `
-    <div class="feedback good">
-      <strong>${sim.reportedTitle}</strong>
-      <p>${sim.reportedBody}</p>
-    </div>
-    <button class="primary" data-action="to-contain">${sim.continue}</button>
-  `;
-}
-
-function deletedView() {
-  const sim = c().sim;
-  return `
-    <div class="feedback partial">
-      <strong>${sim.deletedTitle}</strong>
-      <p>${sim.deletedBody}</p>
-    </div>
-    <button class="primary" data-action="to-contain">${sim.continue}</button>
-  `;
-}
-
-function ransomView() {
-  const sim = c().sim;
-  return `
-    ${cueBlock("cueRansom")}
-    <div class="ransom-screen">
-      <div class="ransom-card">
-        <p class="eyebrow">⚠ ${sim.ransomTitle}</p>
-        <h2>${sim.ransomTitle}</h2>
-        <p>${sim.ransomBody}</p>
-        <div class="action-row">
-          <button class="primary danger" data-action="ransom" data-value="pay">${sim.ransomPay}</button>
-          <button class="secondary" data-action="ransom" data-value="disconnect">${sim.ransomDisconnect}</button>
-          <button class="ghost" data-action="ransom" data-value="restart">${sim.ransomRestart}</button>
+    <div class="mini mini-office">
+      <div class="mini-deco" aria-hidden="true">
+        <div class="mini-wall">
+          <span class="mini-clock">${esc(stage.clock)}</span>
+          <div class="mini-calendar"><span>16</span><i></i></div>
         </div>
+        <div class="mini-surface"></div>
+        <div class="mini-laptop">
+          <div class="mini-screen">
+            <div class="mock-window mock-compose">
+              <div class="mock-bar"><i></i><i></i><i></i><span>…</span></div>
+              <div class="mock-mail">
+                <span class="mock-line short"></span>
+                <span class="mock-line"></span>
+                <span class="mock-line"></span>
+                <span class="mock-line short"></span>
+              </div>
+            </div>
+            <div class="mock-chat">
+              <b></b>
+              <span></span>
+              <span class="in"></span>
+              <span></span>
+              <span class="in"></span>
+            </div>
+          </div>
+          <div class="mini-base"></div>
+        </div>
+        <div class="mini-keyboard"></div>
+        <span class="mini-mug">☕</span>
+      </div>
+      <div class="mini-objects">
+        ${hot(stage, "a", 82, 68)}
+        ${hot(stage, "b", 30, 62)}
+        ${hot(stage, "c", 86, 18)}
+        ${hot(stage, "d", 60, 34)}
       </div>
     </div>
   `;
 }
 
-function ransomResultView() {
-  const sim = c().sim;
-  const map = {
-    pay: { text: sim.ransomPaid, cls: "bad" },
-    disconnect: { text: sim.ransomContained, cls: "good" },
-    restart: { text: sim.ransomRestarted, cls: "partial" },
+function miniLog(stage) {
+  return `
+    <div class="mini mini-log">
+      <div class="mini-deco" aria-hidden="true">
+        <div class="mini-wall">
+          <span class="mini-clock">${esc(stage.clock)}</span>
+          <span class="mini-note">${esc(stage.frame.title)}</span>
+        </div>
+        <div class="mini-surface"></div>
+        <span class="mini-pen"></span>
+      </div>
+      <div class="mini-objects">
+        ${hot(stage, "a", 26, 45, "hot-paper")}
+        ${hot(stage, "b", 74, 42, "hot-paper")}
+        ${hot(stage, "c", 26, 77, "hot-paper")}
+        ${hot(stage, "d", 74, 74, "hot-paper")}
+      </div>
+    </div>
+  `;
+}
+
+function miniBoard(stage) {
+  return `
+    <div class="mini mini-board">
+      <div class="mini-deco" aria-hidden="true">
+        <div class="mini-cork"><span class="mini-clock">${esc(stage.clock)}</span></div>
+      </div>
+      <div class="mini-objects">
+        ${hot(stage, "a", 25, 34, "hot-card")}
+        ${hot(stage, "b", 75, 31, "hot-card")}
+        ${hot(stage, "c", 25, 74, "hot-card")}
+        ${hot(stage, "d", 75, 71, "hot-card")}
+      </div>
+    </div>
+  `;
+}
+
+function g1Scene(stage) {
+  const scenes = {
+    mail: miniMail,
+    ransom: miniRansom,
+    phone: miniOffice,
+    log: miniLog,
+    board: miniBoard,
   };
-  const result = map[state.ransomAction] || map.pay;
+  return (scenes[stage.frame.kind] || miniMail)(stage);
+}
+
+function g1StageView() {
+  const g1 = c().g1;
+  const stage = g1.stages[state.g1.i];
+  const answerId = state.g1.answers[state.g1.i];
+  const chosen = stage.options.find((option) => option.id === answerId);
+
   return `
-    <div class="feedback ${result.cls}">
-      <strong>${state.ransomAction === "disconnect" ? sim.ransomDisconnect : state.ransomAction === "pay" ? sim.ransomPay : sim.ransomRestart}</strong>
-      <p>${result.text}</p>
+    <div class="meta">
+      ${modeBadge()}
+      <span>${esc(g1.label)} · ${esc(stage.step)} · ${esc(stage.ref)}</span>
     </div>
-    <button class="primary" data-action="to-contain">${sim.continue}</button>
+
+    <div class="g1-head">
+      <div>
+        <p class="eyebrow">${esc(g1.stageOf.replace("{n}", String(state.g1.i + 1)))}</p>
+        <h1>${esc(stage.minute)} · ${esc(stage.step)}</h1>
+      </div>
+      ${
+        chosen
+          ? ""
+          : `<div class="timer" data-timer-wrap>
+               <span class="timer-label">${esc(g1.clockTitle)}</span>
+               <strong class="timer-value" data-timer>00:30</strong>
+               <span class="timer-hint" data-timer-label>${esc(g1.voteHint)}</span>
+             </div>`
+      }
+    </div>
+
+    ${metersView()}
+
+    <div class="scenario-context">
+      <p class="eyebrow">${esc(stage.clock)} · ${esc(stage.step)}</p>
+      <p>${esc(stage.scene)}</p>
+    </div>
+
+    <h2 class="prompt">${esc(stage.question)}</h2>
+
+    ${cueBlock(stage.cue)}
+
+    ${g1SceneHead(stage)}
+    ${g1Scene(stage)}
+    <p class="stage-ui-hint">${esc(g1.pickHint)}</p>
+
+    ${
+      chosen
+        ? `
+          <div class="feedback ${verdictClass(chosen.verdict)}">
+            <strong>${esc(c().common[chosen.verdict])} · ${chosen.points} ${esc(c().common.points)}</strong>
+            <p>${esc(chosen.feedback)}</p>
+            <p class="feedback-detail"><em>${esc(g1.youPicked)}</em> ${esc(chosen.label)}</p>
+          </div>
+          <div class="btn-row">
+            <button class="primary" data-action="g1-next">
+              ${state.g1.i + 1 < g1.stages.length ? esc(c().common.next) : esc(g1.debrief.title)}
+            </button>
+          </div>
+        `
+        : ""
+    }
+
+    <div class="btn-row">
+      <button class="ghost" data-action="go" data-path="">${c().common.backHome}</button>
+    </div>
   `;
 }
 
-function containView() {
-  const sim = c().sim;
-  const options = [
-    ["disconnect", sim.containDisconnect],
-    ["passwords", sim.containPasswords],
-    ["call", sim.containCall],
-  ];
+function g1DebriefView() {
+  const g1 = c().g1;
+  const common = c().common;
+  const score = g1Score();
+
   return `
-    ${cueBlock("cueContain")}
-    <h1>${sim.containTitle}</h1>
-    <p class="lede">${sim.containBody}</p>
-    <div class="check-list">
-      ${options
+    <div class="meta">
+      ${modeBadge()}
+      <span>${esc(g1.label)} · ${esc(g1.subtitle)}</span>
+    </div>
+
+    <p class="eyebrow">${esc(g1.label)} · ${esc(g1.debrief.scoreLabel)}</p>
+    <h1>${esc(g1.debrief.title)}</h1>
+    <p class="lede">${esc(g1.debrief.lede)}</p>
+    <p class="score-big">${score}<small> / 100</small></p>
+
+    ${metersView()}
+
+    <h2>${esc(g1.debrief.pathTitle)}</h2>
+    <ul class="summary-list">
+      ${g1.stages
+        .map((stage, index) => {
+          const optionId = state.g1.answers[index];
+          const option = stage.options.find((item) => item.id === optionId);
+          if (!option) return "";
+          return `
+            <li class="stacked">
+              <span><strong>${esc(stage.minute)} · ${esc(stage.step)}</strong><br />${option.icon}
+                ${esc(option.short)} <small>· ${esc(option.where)}</small></span>
+              <span class="pts ${verdictClass(option.verdict)}">${option.points} ${esc(common.points)}</span>
+            </li>
+          `;
+        })
+        .join("")}
+    </ul>
+
+    <h2>${esc(g1.debrief.keyTitle)}</h2>
+    <ol class="model-list">
+      ${g1.stages
         .map(
-          ([value, label]) => `
-            <button class="check ${state.containActions.includes(value) ? "on" : ""}"
-              data-action="contain-toggle" data-value="${value}">
-              <span class="check-box">${state.containActions.includes(value) ? "✓" : ""}</span>
-              <span>${label}</span>
-            </button>
+          (stage) => `
+            <li>
+              <strong>${esc(stage.minute)} · ${esc(stage.step)}</strong>
+              <span>${esc(bestOption(stage).label)}</span>
+            </li>
           `
         )
         .join("")}
-    </div>
-    ${state.containActions.length === 3 ? `<div class="feedback good"><p>${sim.containDone}</p></div>` : ""}
-    <button class="primary" data-action="to-contacts">${sim.continue}</button>
-  `;
-}
+    </ol>
+    <p class="hint">${esc(g1.debrief.keyNote)}</p>
 
-function contactsView() {
-  const sim = c().sim;
-  const contacts = [
-    ["it", sim.contactIT, sim.contactITRole],
-    ["circl", sim.contactCIRCL, sim.contactCIRCLRole],
-    ["cnpd", sim.contactCNPD, sim.contactCNPDRole],
-    ["bank", sim.contactBank, sim.contactBankRole],
-    ["police", sim.contactPolice, sim.contactPoliceRole],
-    ["provider", sim.contactProvider, sim.contactProviderRole],
-  ];
-  return `
-    ${cueBlock("cueContacts")}
-    <div class="phone-app">
-      <div class="app-bar">
-        <span class="app-title">${sim.contactsTitle}</span>
-        <span class="app-sub">${sim.contactsSubtitle}</span>
-      </div>
-      <div class="contact-list">
-        ${contacts
-          .map(([id, name, role]) => {
-            const called = state.contacts.includes(id);
-            return `
-              <div class="contact-row">
-                <div class="contact-info">
-                  <span class="avatar soft">${initials(name)}</span>
-                  <div><strong>${esc(name)}</strong><span>${esc(role)}</span></div>
-                </div>
-                <button class="${called ? "secondary" : "primary"}" data-action="call-contact" data-id="${id}">
-                  ${called ? sim.called : sim.call}
-                </button>
-              </div>
-            `;
-          })
-          .join("")}
-      </div>
-    </div>
-    ${state.contacts.length ? `<div class="feedback good"><p>${sim.contactsDone}</p></div>` : ""}
-    <button class="primary" data-action="to-log">${sim.continue}</button>
-  `;
-}
-
-function logFormView() {
-  const sim = c().sim;
-  return `
-    ${cueBlock("cueLog")}
-    <h1>${sim.logTitle}</h1>
-    <p class="lede">${sim.logSubtitle}</p>
-    <form id="scenario-log-form" novalidate>
-      ${logFields("scenario")}
-      <button class="primary" type="submit">${sim.saveLog}</button>
-    </form>
-  `;
-}
-
-function messageView() {
-  const sim = c().sim;
-  return `
-    ${cueBlock("cueMessage")}
-    <div class="chat-app">
-      <div class="app-bar">
-        <span class="app-title">${sim.messageTitle}</span>
-        <span class="app-sub">${sim.messageSubtitle}</span>
-      </div>
-      <div class="chat-bubble">${sim.messageSubtitle}</div>
-      <textarea id="message-text" class="chat-input" maxlength="1200"
-        placeholder="${esc(sim.messagePlaceholder)}">${esc(state.message)}</textarea>
-      <div class="btn-row">
-        <button class="secondary" data-action="message-template">${sim.template}</button>
-        <button class="primary" data-action="send-message">${sim.sendMessage}</button>
-      </div>
-    </div>
-  `;
-}
-
-function debriefView() {
-  const sim = c().sim;
-  const ui = c().ui;
-  return `
-    <h1>${sim.debriefTitle}</h1>
-    <p class="lede">${sim.debriefBody}</p>
-
-    <div class="log-sheet">
-      <p class="eyebrow">${sim.logTitle}</p>
-      <dl>
-        <dt>${ui.nameLabel}</dt><dd>${esc(state.log.name) || "—"}</dd>
-        <dt>${ui.timeLabel}</dt><dd>${esc(state.log.time) || "—"}</dd>
-        <dt>${ui.descriptionLabel}</dt><dd>${esc(state.log.description) || "—"}</dd>
-        <dt>${ui.affectedLabel}</dt><dd>${esc(state.log.affected) || "—"}</dd>
-      </dl>
-    </div>
-
-    <div class="notice">
-      <strong>${sim.messageTitle}</strong>
-      <p>${esc(state.message) || "—"}</p>
-    </div>
-
-    <h2>${sim.takeawaysTitle}</h2>
+    <h2>${esc(common.fiveTitle)}</h2>
     <ul class="summary-list">
-      ${sim.takeaways.map((item) => `<li><span>${esc(item)}</span></li>`).join("")}
+      ${common.five.map((item) => `<li><span>${esc(item)}</span></li>`).join("")}
     </ul>
 
+    <div class="notice">
+      <strong>${esc(common.legalTitle)}</strong>
+      <p>${esc(common.legalNotice)}</p>
+    </div>
+
     <div class="btn-row">
-      <button class="primary" data-action="replay">${sim.replay}</button>
-      <button class="secondary" data-action="go" data-path="">${sim.backHome}</button>
+      <button class="primary" data-action="g1-replay">${esc(g1.debrief.replay)}</button>
+      <button class="secondary" data-action="go" data-path="">${esc(common.backHome)}</button>
     </div>
   `;
 }
 
-function deviceView() {
-  const sim = c().sim;
-  const ctx = c().scenarios.laptop.context;
+/* ---------- Game #2: hands-on desk ---------- */
+
+function g2TaskDone(task) {
+  if (task === "a" || task === "c") return Boolean(state.g2.revealed[task]);
+  return state.g2.checked;
+}
+
+function g2DeskIcon(target, icon, label) {
+  const badge = c().g2.badges[target];
   return `
-    ${cueBlock("cueLaptop")}
-    <div class="file-app">
-      <div class="app-bar">
-        <span class="app-title">Files</span>
-        <span class="app-sub">${sim.laptopTitle}</span>
-      </div>
-      <p class="file-banner">${esc(sim.laptopBody)}</p>
-      <div class="file-list">
-        ${ctx.details
-          .map(
-            (item, index) => `
-              <div class="file-row">
-                <span class="file-icon">${index === 0 ? "📄" : index === 1 ? "📁" : "💻"}</span>
-                <span>${esc(item)}</span>
-              </div>
-            `
-          )
-          .join("")}
-      </div>
-      <div class="action-row">
-        <button class="primary" data-action="laptop" data-value="wipe">${sim.laptopWipe}</button>
-        <button class="secondary" data-action="laptop" data-value="passwords">${sim.laptopPasswords}</button>
-        <button class="secondary" data-action="laptop" data-value="report">${sim.laptopReport}</button>
-        <button class="ghost" data-action="laptop" data-value="wait">${sim.laptopWait}</button>
-      </div>
-    </div>
-  `;
-}
-
-function laptopResultView() {
-  const sim = c().sim;
-  const wait = state.laptopAction === "wait";
-  const label =
-    state.laptopAction === "passwords"
-      ? sim.laptopPasswords
-      : state.laptopAction === "report"
-      ? sim.laptopReport
-      : state.laptopAction === "wait"
-      ? sim.laptopWait
-      : sim.laptopWipe;
-  return `
-    ${cueBlock("cueLaptopData")}
-    <div class="feedback ${wait ? "bad" : "good"}">
-      <strong>${label}</strong>
-      <p>${wait ? sim.laptopWaitResult : sim.laptopDone}</p>
-    </div>
-    <button class="primary" data-action="to-contacts-laptop">${sim.continue}</button>
-  `;
-}
-
-
-/* ---------- Challenge 3: point-and-click desk ---------- */
-
-function has(id) {
-  return state.desk.done.includes(id);
-}
-
-function doAction(id) {
-  const action = DESK_ACTIONS[id];
-  if (!action || has(id)) return false;
-  state.desk.done.push(id);
-  state.desk.flags[action.flag] = true;
-  state.desk.path.push({
-    id,
-    label: c().sim[action.label] || id,
-    points: action.points,
-  });
-  return true;
-}
-
-function computeScore() {
-  const flags = state.desk.flags;
-  const recognition = (flags.mail ? 10 : 0) + (flags.email ? 10 : 0);
-
-  let contain = (flags.reported ? 10 : 0) + (flags.disconnect ? 10 : 0);
-  if (flags.pay) contain -= 20;
-  if (flags.restart) contain -= 10;
-  contain = clamp(contain, 0, 20);
-
-  let calls =
-    (flags.call_it ? 10 : 0) +
-    (flags.call_circl ? 10 : 0) +
-    (flags.call_cnpd ? 5 : 0) +
-    (flags.call_bank ? 5 : 0) +
-    (flags.call_police ? 5 : 0);
-  calls = clamp(calls, 0, 20);
-
-  const record = flags.log ? 20 : 0;
-
-  let communicate = flags.message ? 20 : 0;
-  if (flags.false_message) communicate -= 10;
-  communicate = clamp(communicate, 0, 20);
-
-  let penalties = 0;
-  if (flags.clicked) penalties -= 15;
-  if (flags.deleted) penalties -= 5;
-
-  const total = clamp(recognition + contain + calls + record + communicate + penalties, 0, 100);
-  return { recognition, contain, calls, record, communicate, penalties, total };
-}
-
-function osIcon(target, icon, label) {
-  return `
-    <button class="os-icon" data-action="desk-open" data-target="${target}">
-      <span class="os-glyph">${icon}</span>
+    <button class="os-icon ${state.g2.seen[target] ? "seen" : ""}" data-action="g2-open" data-target="${target}">
+      ${badge ? `<span class="obj-badge">${esc(badge)}</span>` : ""}
+      ${state.g2.seen[target] ? `<span class="obj-seen" aria-hidden="true">✓</span>` : ""}
+      <span class="os-glyph" aria-hidden="true">${icon}</span>
       <span>${esc(label)}</span>
     </button>
   `;
 }
 
-function deskView() {
-  const sim = c().sim;
-  const score = computeScore();
-  const steps = [
-    [sim.recognition, score.recognition, 20, has("open_mail") && has("open_email")],
-    [sim.contain, score.contain, 20, has("disconnect") || has("report_email")],
-    [sim.calls, score.calls, 20, has("call_it") && has("call_circl")],
-    [sim.record, score.record, 20, has("log")],
-    [sim.communicate, score.communicate, 20, has("message")],
-  ];
+function g2SeenTick(id) {
+  return state.g2.seen[id] ? `<span class="obj-seen" aria-hidden="true">✓</span>` : "";
+}
 
+function g2IntroView() {
+  const g2 = c().g2;
   return `
-    ${cueBlock("cueDesk")}
-    <p class="hint">${sim.deskHint}</p>
+    <div class="meta">
+      ${modeBadge()}
+      <span>${esc(g2.label)} · ${esc(g2.subtitle)}</span>
+    </div>
+
+    <p class="eyebrow">${esc(g2.label)}</p>
+    <h1>${esc(g2.title)}</h1>
+    <p class="lede">${esc(g2.lede)}</p>
+
+    <div class="notice">
+      <strong>${esc(g2.briefTitle)}</strong>
+      <p>${esc(g2.brief)}</p>
+    </div>
+
+    <h2>${esc(g2.howTitle)}</h2>
+    <ul class="summary-list">
+      ${g2.how.map((item) => `<li><span>${esc(item)}</span></li>`).join("")}
+    </ul>
+
+    ${cueBlock(g2.cues.intro)}
+
+    <p class="hint">${g2.introNote}</p>
+
+    <div class="btn-row">
+      <button class="primary" data-action="g2-start">${esc(g2.start)}</button>
+      <button class="ghost" data-action="go" data-path="">${c().common.backHome}</button>
+    </div>
+  `;
+}
+
+function g2DeskView() {
+  const g2 = c().g2;
+  return `
+    <div class="meta">
+      ${modeBadge()}
+      <span>${esc(g2.label)} · ${esc(g2.subtitle)}</span>
+    </div>
+
+    <p class="hint">${esc(g2.deskHint)}</p>
 
     <div class="desk">
       <div class="desk-wall">
-        <span class="desk-clock">09:14</span>
-        <span class="desk-poster">“If in doubt, report it.”</span>
+        <span class="desk-clock">09:20</span>
+        <div class="desk-whiteboard">
+          <strong>${esc(g2.wall.title)}</strong>
+          ${g2.wall.lines.map((line) => `<span>${esc(line)}</span>`).join("")}
+          <span class="wall-alert">${esc(g2.wall.alert)}</span>
+        </div>
+        <span class="desk-poster">${esc(g2.poster)}</span>
       </div>
+
       <div class="desk-surface">
         <div class="laptop">
           <div class="laptop-screen">
+            <div class="laptop-bar">
+              <span class="ui-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="laptop-bar-text">${esc(g2.laptopBar)}</span>
+            </div>
             <div class="os-grid">
-              ${osIcon("mail", "✉️", sim.mail)}
-              ${osIcon("files", "📁", sim.files)}
-              ${osIcon("notes", "📝", sim.notes)}
-              ${osIcon("log", "📋", sim.incidentLog)}
-              ${osIcon("messages", "💬", sim.messages)}
-              <button class="os-icon" data-action="desk-action" data-id="disconnect">
-                <span class="os-glyph">🔌</span>
-                <span>${esc(sim.containDisconnect)}</span>
-              </button>
+              ${g2DeskIcon("mail", "✉️", g2.objects.mail)}
+              ${g2DeskIcon("signin", "🛡️", g2.objects.signin)}
+              ${g2DeskIcon("bank", "🏦", g2.objects.bank)}
+            </div>
+            <div class="laptop-dock" aria-hidden="true">
+              <i></i><i></i><i></i><i></i>
             </div>
           </div>
           <div class="laptop-base"></div>
-          <span class="desk-label">${sim.laptop}</span>
+          <span class="desk-label">${esc(g2.laptopLabel)}</span>
         </div>
 
-        <button class="desk-paper" data-action="desk-open" data-target="beneficiaries">
-          <span class="paper-icon">📄</span>
-          <span>${sim.beneficiaries}</span>
+        <div class="desk-front" aria-hidden="true">
+          <div class="desk-keyboard"></div>
+          <div class="desk-mouse"></div>
+          <div class="desk-mug">☕</div>
+        </div>
+
+        <button class="desk-paper ${state.g2.seen.worksheet ? "seen" : ""}" data-action="g2-open" data-target="worksheet">
+          ${g2SeenTick("worksheet")}
+          <span class="paper-icon" aria-hidden="true">📄</span>
+          <span>${esc(g2.objects.worksheet)}</span>
+          <small>${esc(g2.subs.worksheet)}</small>
         </button>
-        <button class="desk-paper finance" data-action="desk-open" data-target="finance">
-          <span class="paper-icon">📁</span>
-          <span>${sim.finance}</span>
+
+        <button class="desk-phone ${state.g2.seen.phone ? "seen" : ""}" data-action="g2-open" data-target="phone">
+          ${g2SeenTick("phone")}
+          <span class="phone-glyph" aria-hidden="true">📱</span>
+          <span>${esc(g2.objects.phone)}</span>
+          <small>${esc(g2.subs.phone)}</small>
         </button>
-        <button class="desk-phone" data-action="desk-open" data-target="phone">
-          <span class="phone-glyph">📱</span>
-          <span>${sim.phone}</span>
-        </button>
-        <button class="desk-sticky" data-action="desk-open" data-target="note">
-          9:14<br />weird email
-        </button>
-        <button class="desk-log" data-action="desk-open" data-target="log">
-          <span>📋</span>
-          <span>${sim.incidentLog}</span>
+
+        <button class="desk-sticky ${state.g2.seen.note ? "seen" : ""}" data-action="g2-open" data-target="note">
+          ${g2SeenTick("note")}
+          <span aria-hidden="true">09:20<br />€4,200</span>
         </button>
       </div>
     </div>
 
     <div class="desk-hud">
       <div class="desk-steps">
-        ${steps
+        ${["a", "b", "c"]
           .map(
-            ([label, value, max, done]) =>
-              `<span class="desk-step ${done ? "done" : ""}">${done ? "✓" : "○"} ${esc(label)} ${value}/${max}</span>`
+            (task) =>
+              `<button class="desk-step ${g2TaskDone(task) ? "done" : ""}" data-action="g2-open"
+                 data-target="worksheet" data-task="${task}">
+                 ${g2TaskDone(task) ? "✓" : "○"} ${esc(g2.hud[`task${task.toUpperCase()}`])}
+               </button>`
           )
           .join("")}
       </div>
-      <div class="desk-score">${sim.score}: <strong>${score.total}</strong></div>
-      <button class="secondary" data-action="desk-open" data-target="debrief">${sim.control}</button>
+      <div class="desk-hud-actions">
+        <button class="secondary" data-action="g2-open" data-target="brief">${esc(g2.hud.brief)}</button>
+        <button class="secondary" data-action="g2-open" data-target="debrief">${esc(g2.hud.debrief)}</button>
+      </div>
     </div>
-
-    ${state.desk.modal ? deskModalView() : ""}
+    ${state.g2.modal ? g2ModalView() : ""}
   `;
 }
 
-function deskModalView() {
+function g2ModalView() {
   const views = {
-    mail: deskMailModal,
-    email: deskEmailModal,
-    fakeLogin: deskFakeLoginModal,
-    reported: deskReportedModal,
-    deleted: deskDeletedModal,
-    ransom: deskRansomModal,
-    ransomResult: deskRansomResultModal,
-    contained: deskContainedModal,
-    phone: deskPhoneModal,
-    files: deskFilesModal,
-    document: deskDocumentModal,
-    note: deskNoteModal,
-    notes: deskNoteModal,
-    log: deskLogModal,
-    message: deskMessageModal,
-    messages: deskMessageModal,
-    debrief: deskDebriefModal,
+    mail: g2MailModal,
+    mailDetail: g2MailDetailModal,
+    attachment: g2AttachmentModal,
+    signin: g2SigninModal,
+    bank: g2BankModal,
+    phone: g2PhoneModal,
+    worksheet: g2WorksheetModal,
+    note: g2NoteModal,
+    brief: g2BriefModal,
+    debrief: g2DebriefModal,
   };
-  const view = views[state.desk.modal];
+  const view = views[state.g2.modal];
   if (!view) return "";
   return `
-    <div class="desk-modal-backdrop" data-action="desk-close">
+    <div class="desk-modal-backdrop" data-action="g2-close">
       <div class="desk-modal" role="dialog" aria-modal="true">
-        <button class="desk-modal-close" data-action="desk-close" aria-label="${c().sim.close}">×</button>
+        <button class="desk-modal-close" data-action="g2-close" aria-label="${esc(c().common.close)}">×</button>
         ${view()}
       </div>
     </div>
   `;
 }
 
-function deskMailModal() {
-  const sim = c().sim;
-  const ctx = c().scenarios.phishing.context;
+function g2MailModal() {
+  const mail = c().g2.mail;
   return `
     <div class="phone-app">
       <div class="app-bar">
-        <span class="app-title">${sim.mail}</span>
-        <span class="app-sub">${sim.inbox}</span>
+        <span class="app-title">${esc(mail.appTitle)}</span>
+        <span class="app-sub">${esc(mail.appSub)}</span>
       </div>
-      <div class="search-bar">${sim.search}</div>
+      <div class="search-bar">${esc(mail.search)}</div>
       <div class="mail-list">
-        <button class="mail-row unread" data-action="desk-action" data-id="open_email">
-          <span class="avatar">BL</span>
-          <span class="mail-row-text">
-            <strong>${esc(ctx.from)}</strong>
-            <span>${esc(ctx.subject)}</span>
-            <span class="preview">${esc(ctx.body.slice(0, 64))}…</span>
-          </span>
-          <span class="mail-time">09:14</span>
-        </button>
-        <div class="mail-row">
-          <span class="avatar soft">NL</span>
-          <span class="mail-row-text">
-            <strong>${esc(sim.newsletter)}</strong>
-            <span>${esc(sim.newsletterSubject)}</span>
-            <span class="preview">Our monthly update…</span>
-          </span>
-          <span class="mail-time">08:02</span>
-        </div>
-        <div class="mail-row">
-          <span class="avatar soft">JD</span>
-          <span class="mail-row-text">
-            <strong>${esc(sim.colleagueName)}</strong>
-            <span>${esc(sim.colleagueSubject)}</span>
-            <span class="preview">Thanks, I will send the file…</span>
-          </span>
-          <span class="mail-time">Yesterday</span>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function deskEmailModal() {
-  const sim = c().sim;
-  const ctx = c().scenarios.phishing.context;
-  return `
-    <div class="phone-app">
-      <div class="app-bar">
-        <span class="app-title">${sim.mail}</span>
-        <span class="app-sub">${sim.openEmail}</span>
-      </div>
-      <div class="mail-detail-head">
-        <span class="avatar">BL</span>
-        <div>
-          <strong>${esc(ctx.from)}</strong>
-          <span>to me</span>
-        </div>
-      </div>
-      <h3>${esc(ctx.subject)}</h3>
-      <p>${esc(ctx.body)}</p>
-      <p class="mail-link">${esc(ctx.link)}</p>
-      <span class="attachment">${esc(ctx.attachment)}</span>
-      <div class="action-row">
-        <button class="primary" data-action="desk-action" data-id="click_link">${sim.openInvoice}</button>
-        <button class="secondary" data-action="desk-action" data-id="report_email">${sim.reportIt}</button>
-        <button class="ghost" data-action="desk-action" data-id="delete_email">${sim.deleteIt}</button>
-      </div>
-    </div>
-  `;
-}
-
-function deskFakeLoginModal() {
-  const sim = c().sim;
-  const ui = c().ui;
-  return `
-    <div class="fake-login">
-      <div class="fake-login-card">
-        <p class="eyebrow">${ui.simulation} · Banque de Luxembourg</p>
-        <h3>${ui.fakeLoginTitle}</h3>
-        <label>${ui.fakeLoginId}</label>
-        <input type="text" value="client@ngo.example" disabled />
-        <label>${ui.fakeLoginPassword}</label>
-        <input type="text" value="••••••••" disabled />
-        <button class="primary" type="button" disabled>${ui.fakeLoginButton}</button>
-        <p class="notice" style="margin-top:.9rem">${ui.fakeLoginNotice}</p>
-      </div>
-    </div>
-    <button class="primary" data-action="desk-open" data-target="ransom">${sim.continue}</button>
-  `;
-}
-
-function deskReportedModal() {
-  const sim = c().sim;
-  return `
-    <div class="feedback good">
-      <strong>${sim.reportedTitle}</strong>
-      <p>${sim.reportedBody}</p>
-    </div>
-    <button class="secondary" data-action="desk-close">${sim.close}</button>
-  `;
-}
-
-function deskDeletedModal() {
-  const sim = c().sim;
-  return `
-    <div class="feedback partial">
-      <strong>${sim.deletedTitle}</strong>
-      <p>${sim.deletedBody}</p>
-    </div>
-    <button class="secondary" data-action="desk-close">${sim.close}</button>
-  `;
-}
-
-function deskRansomModal() {
-  const sim = c().sim;
-  return `
-    <div class="ransom-screen">
-      <div class="ransom-card">
-        <p class="eyebrow">⚠ ${sim.ransomTitle}</p>
-        <h2>${sim.ransomTitle}</h2>
-        <p>${sim.ransomBody}</p>
-        <div class="action-row">
-          <button class="primary danger" data-action="desk-action" data-id="pay_ransom">${sim.ransomPay}</button>
-          <button class="secondary" data-action="desk-action" data-id="disconnect">${sim.ransomDisconnect}</button>
-          <button class="ghost" data-action="desk-action" data-id="restart">${sim.ransomRestart}</button>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function deskRansomResultModal() {
-  const sim = c().sim;
-  const flags = state.desk.flags;
-  const text = flags.pay ? sim.ransomPaid : flags.disconnect ? sim.ransomContained : sim.ransomRestarted;
-  const cls = flags.disconnect ? "good" : "bad";
-  return `
-    <div class="feedback ${cls}">
-      <strong>${flags.pay ? sim.ransomPay : flags.disconnect ? sim.ransomDisconnect : sim.ransomRestart}</strong>
-      <p>${text}</p>
-    </div>
-    <button class="secondary" data-action="desk-close">${sim.close}</button>
-  `;
-}
-
-function deskContainedModal() {
-  const sim = c().sim;
-  return `
-    <div class="feedback good">
-      <strong>${sim.containDisconnect}</strong>
-      <p>${sim.ransomContained}</p>
-    </div>
-    <button class="secondary" data-action="desk-close">${sim.close}</button>
-  `;
-}
-
-function deskPhoneModal() {
-  const sim = c().sim;
-  const contacts = [
-    ["call_it", sim.contactIT, sim.contactITRole],
-    ["call_circl", sim.contactCIRCL, sim.contactCIRCLRole],
-    ["call_cnpd", sim.contactCNPD, sim.contactCNPDRole],
-    ["call_bank", sim.contactBank, sim.contactBankRole],
-    ["call_police", sim.contactPolice, sim.contactPoliceRole],
-  ];
-  return `
-    <div class="phone-app">
-      <div class="app-bar">
-        <span class="app-title">${sim.contactsTitle}</span>
-        <span class="app-sub">${sim.contactsSubtitle}</span>
-      </div>
-      <div class="contact-list">
-        ${contacts
-          .map(([id, name, role]) => {
-            const called = has(id);
-            return `
-              <div class="contact-row">
-                <div class="contact-info">
-                  <span class="avatar soft">${initials(name)}</span>
-                  <div><strong>${esc(name)}</strong><span>${esc(role)}</span></div>
-                </div>
-                <button class="${called ? "secondary" : "primary"}" data-action="desk-action" data-id="${id}">
-                  ${called ? sim.called : sim.call}
-                </button>
-              </div>
+        ${mail.rows
+          .map((row) => {
+            const inner = `
+              <span class="avatar ${row.unread ? "" : "soft"}">${esc(row.initials)}</span>
+              <span class="mail-row-text">
+                <strong>${esc(row.from)}</strong>
+                <span>${esc(row.subject)}</span>
+                <span class="preview">${esc(row.preview)}</span>
+              </span>
+              <span class="mail-time">${esc(row.time)}</span>
             `;
+            return row.id === "fraud"
+              ? `<button class="mail-row unread" data-action="g2-open" data-target="mailDetail">${inner}</button>`
+              : `<div class="mail-row">${inner}</div>`;
           })
           .join("")}
       </div>
     </div>
-    <button class="secondary" data-action="desk-close">${sim.close}</button>
   `;
 }
 
-function deskFilesModal() {
-  const sim = c().sim;
+function g2MailDetailModal() {
+  const detail = c().g2.mail.detail;
   return `
     <div class="phone-app">
       <div class="app-bar">
-        <span class="app-title">${sim.files}</span>
-        <span class="app-sub">${sim.laptop}</span>
+        <span class="app-title">${esc(detail.subject)}</span>
+        <span class="app-sub">${esc(detail.time)}</span>
       </div>
-      <div class="file-list">
-        <button class="file-row" data-action="desk-open" data-target="document" data-doc="beneficiaries">
-          <span class="file-icon">📄</span>
-          <span>${sim.beneficiaries}</span>
-        </button>
-        <button class="file-row" data-action="desk-open" data-target="document" data-doc="finance">
-          <span class="file-icon">📁</span>
-          <span>${sim.finance}</span>
-        </button>
+      <div class="mail-head-box">
+        <div><strong>${esc(detail.fromName)}</strong> &lt;${esc(detail.fromAddr)}&gt;</div>
+        <div class="mono">Reply-To: ${esc(detail.replyTo)}</div>
+        <div>To: ${esc(detail.to)}</div>
+        <div class="mono">${esc(detail.auth)}</div>
       </div>
-    </div>
-    <button class="secondary" data-action="desk-close">${sim.close}</button>
-  `;
-}
-
-function deskDocumentModal() {
-  const sim = c().sim;
-  const doc = state.desk.doc;
-  const title = doc === "finance" ? sim.finance : sim.beneficiaries;
-  const text = doc === "finance" ? sim.docFinance : sim.docBeneficiaries;
-  return `
-    <p class="eyebrow">${sim.laptop}</p>
-    <h2>${esc(title)}</h2>
-    <p>${esc(text)}</p>
-    <button class="secondary" data-action="desk-close">${sim.close}</button>
-  `;
-}
-
-function deskNoteModal() {
-  const sim = c().sim;
-  return `
-    <div class="desk-sticky large">${esc(sim.noteText)}</div>
-    <button class="secondary" data-action="desk-close">${sim.close}</button>
-  `;
-}
-
-function deskLogModal() {
-  const sim = c().sim;
-  return `
-    <h2>${sim.logTitle}</h2>
-    <p>${sim.logSubtitle}</p>
-    ${state.desk.error === "log" ? `<div class="feedback partial"><p>${sim.logIncomplete}</p></div>` : ""}
-    <form id="desk-log-form" novalidate>
-      ${logFields("desk")}
-      <button class="primary" type="submit">${sim.saveLog}</button>
-    </form>
-  `;
-}
-
-function deskMessageModal() {
-  const sim = c().sim;
-  return `
-    <div class="chat-app">
-      <div class="app-bar">
-        <span class="app-title">${sim.messageTitle}</span>
-        <span class="app-sub">${sim.messageSubtitle}</span>
+      <div class="mail-body-box">
+        ${detail.body.map((line) => `<p>${esc(line)}</p>`).join("")}
       </div>
-      <div class="chat-bubble">${sim.messageSubtitle}</div>
-      ${state.desk.error === "message" ? `<div class="feedback partial" style="margin:0 1rem .8rem"><p>${sim.messageIncomplete}</p></div>` : ""}
-      <textarea id="desk-message" class="chat-input" maxlength="1200" placeholder="${esc(sim.messagePlaceholder)}"></textarea>
-      <div class="btn-row" style="padding:0 1rem 1rem">
-        <button class="secondary" data-action="desk-message-template">${sim.template}</button>
-        <button class="primary" data-action="desk-message-send" data-value="honest">${sim.sendMessage}</button>
-        <button class="ghost" data-action="desk-message-send" data-value="false">${sim.falseMessage}</button>
-      </div>
+      <button class="attachment-btn" data-action="g2-open" data-target="attachment">
+        📎 ${esc(detail.attachment)} <span>${esc(detail.attachmentMeta)}</span>
+      </button>
+      <p class="notice">${esc(detail.replyNote)}</p>
     </div>
   `;
 }
 
-function treeRow(label, points, taken) {
+function g2AttachmentModal() {
+  const sheet = c().g2.mail.attachment;
   return `
-    <div class="tree-branch ${taken ? "taken" : ""}">
-      <span>${esc(label)}</span>
-      <span>${points > 0 ? "+" : ""}${points}</span>
-    </div>
-  `;
-}
-
-function deskDebriefModal() {
-  const sim = c().sim;
-  const score = computeScore();
-  const categories = [
-    [sim.recognition, score.recognition, 20],
-    [sim.contain, score.contain, 20],
-    [sim.calls, score.calls, 20],
-    [sim.record, score.record, 20],
-    [sim.communicate, score.communicate, 20],
-  ];
-  const correct = [
-    ["report_email", sim.reportIt],
-    ["disconnect", sim.containDisconnect],
-    ["call_it", sim.contactIT],
-    ["call_circl", sim.contactCIRCL],
-    ["log", sim.saveLog],
-    ["message", sim.sendMessage],
-  ];
-
-  return `
-    <p class="eyebrow">${sim.control}</p>
-    <p class="score-big">${score.total}<small> / 100</small></p>
-
-    <ul class="summary-list">
-      ${categories
+    <p class="eyebrow">${esc(sheet.meta)}</p>
+    <h2>${esc(sheet.title)}</h2>
+    <div class="sheet-table">
+      <div class="sheet-row head">
+        ${sheet.headers.map((header) => `<span>${esc(header)}</span>`).join("")}
+      </div>
+      ${sheet.rows
         .map(
-          ([label, value, max]) =>
-            `<li><span>${esc(label)}</span><span class="pts">${value}/${max}</span></li>`
+          (row) =>
+            `<div class="sheet-row">${row.map((cell) => `<span>${esc(cell)}</span>`).join("")}</div>`
         )
         .join("")}
-      <li><span>${sim.penalties}</span><span class="pts">${score.penalties}</span></li>
-    </ul>
+    </div>
+    <div class="feedback bad"><p>${esc(sheet.note)}</p></div>
+  `;
+}
 
-    <h3>${sim.correctPath}</h3>
-    <ul class="summary-list">
-      ${correct
+function g2SigninModal() {
+  const signin = c().g2.signin;
+  return `
+    <p class="eyebrow">${esc(signin.sub)}</p>
+    <h2>${esc(signin.title)}</h2>
+    <ul class="event-list">
+      ${signin.rows
         .map(
-          ([id, label]) =>
-            `<li><span>${has(id) ? "✓" : "○"} ${esc(label)}</span><span class="pts">${
-              has(id) ? sim.done : sim.missed
+          (row) => `
+            <li class="event ${esc(row.tone)}">
+              <span class="event-when">${esc(row.when)}</span>
+              <span class="event-what">${esc(row.what)}</span>
+              <strong>${esc(row.status)}</strong>
+            </li>
+          `
+        )
+        .join("")}
+    </ul>
+    <div class="feedback partial"><p>${esc(signin.note)}</p></div>
+  `;
+}
+
+function g2BankModal() {
+  const bank = c().g2.bank;
+  return `
+    <div class="phone-app bank-app">
+      <div class="app-bar">
+        <span class="app-title">${esc(bank.appTitle)}</span>
+        <span class="app-sub">${esc(bank.appSub)}</span>
+      </div>
+      <div class="balance">
+        <span>${esc(bank.balanceLabel)}</span>
+        <strong>${esc(bank.balance)}</strong>
+      </div>
+      <div class="tx-row danger">
+        <span>${esc(bank.pendingLabel)}</span>
+        <span>${esc(bank.iban)}</span>
+        <strong>${esc(bank.amount)}</strong>
+      </div>
+      <p class="pad"><strong>${esc(bank.statusLabel)} :</strong> ${esc(bank.status)}</p>
+      <p class="warning">${esc(bank.warning)}</p>
+    </div>
+    <div class="notice">
+      <strong>${esc(bank.fraudLabel)}</strong>
+      <p>${esc(bank.fraud)}</p>
+    </div>
+  `;
+}
+
+function g2PhoneModal() {
+  const phone = c().g2.phone;
+  return `
+    <p class="eyebrow">${esc(phone.sub)}</p>
+    <h2>${esc(phone.title)}</h2>
+    <ul class="call-list">
+      ${phone.calls
+        .map(
+          (call) => `
+            <li class="call">
+              <div class="call-head"><strong>${esc(call.who)}</strong><span>${esc(call.when)}</span></div>
+              <p>${esc(call.text)}</p>
+            </li>
+          `
+        )
+        .join("")}
+    </ul>
+    <p class="hint">${esc(phone.hint)}</p>
+  `;
+}
+
+function g2NoteModal() {
+  const sticky = c().g2.sticky;
+  return `
+    <h2>${esc(sticky.title)}</h2>
+    <ul class="timeline">
+      ${sticky.timeline
+        .map(([time, text]) => `<li><strong>${esc(time)}</strong><span>${esc(text)}</span></li>`)
+        .join("")}
+    </ul>
+    <div class="desk-sticky large">${esc(sticky.remark)}</div>
+  `;
+}
+
+function g2BriefModal() {
+  const g2 = c().g2;
+  return `
+    <p class="eyebrow">${esc(g2.label)}</p>
+    <h2>${esc(g2.briefTitle)}</h2>
+    <p>${esc(g2.brief)}</p>
+  `;
+}
+
+function g2WorksheetModal() {
+  const g2 = c().g2;
+  const task = g2.tasks[state.g2.task];
+  const body =
+    state.g2.task === "a" ? g2TaskAView() : state.g2.task === "b" ? g2TaskBView() : g2TaskCView();
+  return `
+    <div class="tabs" role="tablist">
+      ${["a", "b", "c"]
+        .map(
+          (key) => `
+            <button class="tab ${state.g2.task === key ? "active" : ""}" role="tab"
+              aria-selected="${state.g2.task === key ? "true" : "false"}"
+              data-action="g2-task" data-task="${key}">
+              ${esc(g2.tasks[key].tab)} ${g2TaskDone(key) ? "✓" : ""}
+            </button>
+          `
+        )
+        .join("")}
+    </div>
+    <h2>${esc(task.title)}</h2>
+    <p>${esc(task.intro)}</p>
+    ${cueBlock(g2.cues[state.g2.task])}
+    ${body}
+  `;
+}
+
+function g2TaskAView() {
+  const task = c().g2.tasks.a;
+  return `
+    <div class="sheet">
+      ${task.columns
+        .map(
+          (column) => `
+            <div class="sheet-line">
+              <strong>${esc(column.label)}</strong>
+              <span class="sheet-rule"></span>
+              <span class="sheet-hint">${esc(column.hint)}</span>
+            </div>
+          `
+        )
+        .join("")}
+    </div>
+    ${
+      state.g2.revealed.a
+        ? `
+          <h3>${esc(task.modelTitle)}</h3>
+          <ol class="model-list">
+            ${task.model
+              .map(
+                (text, index) =>
+                  `<li><strong>${esc(task.columns[index].label)}</strong><span>${esc(text)}</span></li>`
+              )
+              .join("")}
+          </ol>
+        `
+        : ""
+    }
+    <div class="btn-row">
+      <button class="secondary" data-action="g2-reveal" data-task="a">
+        ${esc(state.g2.revealed.a ? task.hide : task.reveal)}
+      </button>
+    </div>
+  `;
+}
+
+function g2TaskBView() {
+  const task = c().g2.tasks.b;
+  const contacts = c().g2.contacts;
+  const picked = state.g2.picked;
+  const required = contacts.filter((item) => item.need === "yes");
+  const missing = required.filter((item) => !picked.includes(item.id)).length;
+  const extras = picked.filter((id) => {
+    const contact = contacts.find((item) => item.id === id);
+    return contact && contact.need !== "yes";
+  }).length;
+
+  return `
+    <p class="hint">${esc(task.picked.replace("{n}", String(picked.length)))}</p>
+    <div class="check-list">
+      ${contacts
+        .map((contact) => {
+          const on = picked.includes(contact.id);
+          const verdict = !state.g2.checked
+            ? ""
+            : contact.need === "yes"
+            ? on
+              ? `<span class="tag good">${esc(task.required)}</span>`
+              : `<span class="tag warn">${esc(task.required)}</span>`
+            : on
+            ? `<span class="tag warn">${esc(contact.need === "later" ? task.later : task.notNow)}</span>`
+            : "";
+          const why =
+            state.g2.checked || on
+              ? `<p class="check-why"><em>${esc(task.whyLabel)} :</em> ${esc(contact.why)}</p>`
+              : "";
+          return `
+            <div class="check-row ${on ? "on" : ""}">
+              <button class="check" aria-pressed="${on ? "true" : "false"}"
+                data-action="g2-pick" data-id="${contact.id}">
+                <span class="check-box">${on ? "✓" : ""}</span>
+                <span><strong>${esc(contact.name)}</strong><small>${esc(contact.role)}</small></span>
+              </button>
+              ${verdict}
+              ${why}
+            </div>
+          `;
+        })
+        .join("")}
+    </div>
+
+    ${
+      state.g2.checked
+        ? `<div class="feedback ${missing === 0 && extras === 0 ? "good" : "partial"}">
+             <p>${
+               missing === 0
+                 ? task.summaryAll
+                 : task.summaryMissed.replace("{n}", String(missing))
+             }</p>
+             ${
+               extras > 0
+                 ? `<p>${task.summaryExtra.replace("{n}", String(extras))}</p>`
+                 : ""
+             }
+           </div>`
+        : ""
+    }
+
+    <div class="btn-row">
+      <button class="primary" data-action="g2-check">${esc(task.check)}</button>
+      <button class="ghost" data-action="g2-reset">${esc(task.reset)}</button>
+    </div>
+  `;
+}
+
+function g2TaskCView() {
+  const task = c().g2.tasks.c;
+  return `
+    <div class="sheet">
+      ${task.blanks
+        .map(
+          (blank) => `
+            <div class="sheet-line">
+              <strong>${esc(blank.label)}</strong>
+              <span class="sheet-rule"></span>
+            </div>
+          `
+        )
+        .join("")}
+    </div>
+    ${
+      state.g2.revealed.c
+        ? `
+          <h3>${esc(c().g2.debrief.statementTitle)}</h3>
+          <ol class="model-list">
+            ${task.blanks
+              .map(
+                (blank) =>
+                  `<li><strong>${esc(blank.label)}</strong><span>${esc(blank.model)}</span></li>`
+              )
+              .join("")}
+          </ol>
+        `
+        : ""
+    }
+    <p class="hint">${esc(task.note)}</p>
+    <div class="btn-row">
+      <button class="secondary" data-action="g2-reveal" data-task="c">
+        ${esc(state.g2.revealed.c ? task.hide : task.reveal)}
+      </button>
+    </div>
+  `;
+}
+
+function g2DebriefModal() {
+  const g2 = c().g2;
+  const debrief = g2.debrief;
+  const common = c().common;
+  const rows = [
+    ["a", g2.hud.taskA],
+    ["b", g2.hud.taskB],
+    ["c", g2.hud.taskC],
+  ];
+
+  return `
+    <p class="eyebrow">${esc(g2.label)}</p>
+    <h2>${esc(debrief.title)}</h2>
+    <p>${esc(debrief.lede)}</p>
+
+    <h3>${esc(debrief.tasksTitle)}</h3>
+    <ul class="summary-list">
+      ${rows
+        .map(
+          ([task, label]) =>
+            `<li><span>${esc(label)}</span><span class="pts">${
+              g2TaskDone(task) ? esc(debrief.done) : esc(debrief.todo)
             }</span></li>`
         )
         .join("")}
     </ul>
 
-    <h3>${sim.treeTitle}</h3>
-    <div class="tree">
-      <div class="tree-root">${sim.mail}</div>
-      ${treeRow(sim.openEmail, 10, has("open_email"))}
-      ${treeRow(sim.reportIt, 10, has("report_email"))}
-      ${treeRow(sim.openInvoice, -15, has("click_link"))}
-      ${treeRow(sim.deleteIt, -5, has("delete_email"))}
-      <div class="tree-root">${sim.ransomTitle}</div>
-      ${treeRow(sim.containDisconnect, 10, has("disconnect"))}
-      ${treeRow(sim.ransomPay, -20, has("pay_ransom"))}
-      ${treeRow(sim.ransomRestart, -10, has("restart"))}
-      <div class="tree-root">${sim.contactsTitle}</div>
-      ${treeRow(sim.contactIT, 10, has("call_it"))}
-      ${treeRow(sim.contactCIRCL, 10, has("call_circl"))}
-      ${treeRow(sim.contactCNPD, 5, has("call_cnpd"))}
-      ${treeRow(sim.contactBank, 5, has("call_bank"))}
-      ${treeRow(sim.contactPolice, 5, has("call_police"))}
-      <div class="tree-root">${sim.logTitle}</div>
-      ${treeRow(sim.saveLog, 20, has("log"))}
-      <div class="tree-root">${sim.messageTitle}</div>
-      ${treeRow(sim.sendMessage, 20, has("message"))}
-      ${treeRow(sim.falseMessage, -10, has("false_message"))}
-    </div>
+    <h3>${esc(debrief.contactsTitle)}</h3>
+    <ol class="model-list">
+      ${g2.contacts
+        .filter((contact) => contact.need === "yes")
+        .map((contact) => `<li><strong>${esc(contact.name)}</strong><span>${esc(contact.why)}</span></li>`)
+        .join("")}
+    </ol>
 
-    <div class="notice"><strong>${sim.legalTitle}</strong><p>${sim.legalNotice}</p></div>
+    <h3>${esc(debrief.statementTitle)}</h3>
+    <ol class="model-list">
+      ${g2.tasks.c.blanks
+        .map((blank) => `<li><strong>${esc(blank.label)}</strong><span>${esc(blank.model)}</span></li>`)
+        .join("")}
+    </ol>
 
-    <h3>${sim.path}</h3>
-    <ul class="summary-list">
-      ${
-        state.desk.path.length
-          ? state.desk.path
-              .map(
-                (item) =>
-                  `<li><span>${esc(item.label)}</span><span class="pts">${
-                    item.points > 0 ? "+" : ""
-                  }${item.points}</span></li>`
-              )
-              .join("")
-          : `<li><span>—</span><span class="pts">0</span></li>`
-      }
+    <h3>${esc(debrief.orderTitle)}</h3>
+    <ul class="timeline">
+      ${debrief.order.map((item) => `<li><span>${esc(item)}</span></li>`).join("")}
     </ul>
 
-    <button class="secondary" data-action="desk-close">${sim.close}</button>
-  `;
-}
+    <h3>${esc(debrief.takeawaysTitle)}</h3>
+    <ul class="summary-list">
+      ${debrief.takeaways.map((item) => `<li><span>${esc(item)}</span></li>`).join("")}
+    </ul>
 
-function scenarioView() {
-  const scenario = c().scenarios[state.scenarioId];
-  const screens = {
-    desk: deskView,
-    inbox: inboxView,
-    email: emailView,
-    fakeLogin: fakeLoginView,
-    reported: reportedView,
-    deleted: deletedView,
-    ransom: ransomView,
-    ransomResult: ransomResultView,
-    contain: containView,
-    contacts: contactsView,
-    log: logFormView,
-    message: messageView,
-    debrief: debriefView,
-    device: deviceView,
-    laptopResult: laptopResultView,
-  };
-  const view = screens[state.screen] || inboxView;
-
-  return `
-    <div class="meta">
-      ${modeBadge()}
-      <span>${esc(scenario.label)} · ${esc(scenario.title)}</span>
+    <div class="notice">
+      <strong>${esc(common.legalTitle)}</strong>
+      <p>${esc(common.legalNotice)}</p>
     </div>
-    ${view()}
+
     <div class="btn-row">
-      <button class="ghost" data-action="go" data-path="">${c().sim.backHome}</button>
+      <button class="secondary" data-action="g2-close">${esc(debrief.close)}</button>
+      <button class="ghost" data-action="g2-restart">${esc(debrief.restart)}</button>
     </div>
-  `;
-}
-
-/* ---------- Challenge 4 ---------- */
-
-function evaluateLog(data) {
-  const issues = [];
-  let score = 0;
-
-  const name = data.name.trim();
-  const time = data.time.trim();
-  const description = data.description.trim();
-  const affected = data.affected.trim();
-  const desc = description.toLowerCase();
-  const aff = affected.toLowerCase();
-
-  const nameScore = name.length >= 2 ? 20 : 0;
-  score += nameScore;
-  if (!nameScore) issues.push({ field: "name", key: "issueName" });
-
-  const timeScore = time.length >= 3 ? 20 : 0;
-  score += timeScore;
-  if (!timeScore) issues.push({ field: "time", key: "issueTime" });
-
-  let descScore = 0;
-  if (description.length >= 20) descScore += 15;
-  if (/(fraud|unauthori[sz]ed|unknown|suspicious|non autoris|inconnu|suspect)/.test(desc)) descScore += 10;
-  if (/(4[,.]?890|4\s?890|4890|€)/.test(desc)) descScore += 10;
-  if (/(bank|account|transaction|banque|compte|bancaire)/.test(desc)) descScore += 5;
-  score += descScore;
-  if (descScore < 40) issues.push({ field: "description", key: "issueDescription" });
-
-  let affScore = 0;
-  if (affected.length >= 3) affScore += 10;
-  if (/(bank|account|card|funds|money|compte|bancaire|carte|fonds|argent)/.test(aff)) affScore += 10;
-  score += affScore;
-  if (affScore < 20) issues.push({ field: "affected", key: "issueAffected" });
-
-  return { score, issues, fields: { nameScore, timeScore, descScore, affScore } };
-}
-
-function individualLogView() {
-  const sim = c().sim;
-  const ui = c().ui;
-  const bank = c().bank;
-
-  if (state.logResult) {
-    const result = state.logResult;
-    const pct = Math.round((result.score / 100) * 100);
-    const message = pct >= 80 ? ui.strongLog : pct >= 50 ? ui.goodStart : ui.needsWork;
-
-    const fieldRow = (label, score, max, good, partial) => {
-      const text = score === max ? good : score > 0 ? partial : ui.missing;
-      return `<li><span>${label}</span><span class="pts">${score}/${max} · ${text}</span></li>`;
-    };
-
-    return `
-      <p class="eyebrow">${ui.resultEyebrow}</p>
-      <h1>${ui.yourLogSheet}</h1>
-      <p class="score-big">${result.score}<small> / 100</small></p>
-      <p class="lede">${message}</p>
-
-      <h2>${ui.fieldCheck}</h2>
-      <ul class="summary-list">
-        ${fieldRow(ui.nameLabel, result.fields.nameScore, 20, ui.complete, ui.tooShort)}
-        ${fieldRow(ui.timeLabel, result.fields.timeScore, 20, ui.complete, ui.addDate)}
-        ${fieldRow(ui.descriptionLabel, result.fields.descScore, 40, ui.complete, ui.addFacts)}
-        ${fieldRow(ui.affectedLabel, result.fields.affScore, 20, ui.complete, ui.beSpecific)}
-      </ul>
-
-      ${
-        result.issues.length
-          ? `<div class="feedback partial"><strong>${ui.toImprove}</strong>${result.issues
-              .map(
-                (issue) =>
-                  `<p><strong>${esc(ui[`${issue.field}Label`])}:</strong> ${esc(ui[issue.key])}</p>`
-              )
-              .join("")}</div>`
-          : `<div class="feedback good">${ui.allComplete}</div>`
-      }
-
-      <section id="print-area" class="log-sheet">
-        <p class="eyebrow">${ui.printEyebrow}</p>
-        <h2>${ui.individualTitle}</h2>
-        <dl>
-          <dt>${ui.nameLabel}</dt><dd>${esc(state.log.name) || "—"}</dd>
-          <dt>${ui.timeLabel}</dt><dd>${esc(state.log.time) || "—"}</dd>
-          <dt>${ui.descriptionLabel}</dt><dd>${esc(state.log.description) || "—"}</dd>
-          <dt>${ui.affectedLabel}</dt><dd>${esc(state.log.affected) || "—"}</dd>
-        </dl>
-        <p class="hint" style="margin-top:1rem">${esc(bank.account)} · ${esc(bank.date)} · ${esc(bank.amount)} · ${esc(bank.recipient)}</p>
-      </section>
-
-      <div class="model">
-        <h3>${ui.modelAnswer}</h3>
-        <p><strong>${ui.nameLabel}:</strong> ${esc(c().model.name)}</p>
-        <p><strong>${ui.timeLabel}:</strong> ${esc(c().model.time)}</p>
-        <p><strong>${ui.descriptionLabel}:</strong> ${esc(c().model.description)}</p>
-        <p><strong>${ui.affectedLabel}:</strong> ${esc(c().model.affected)}</p>
-      </div>
-
-      <div class="btn-row no-print">
-        <button class="primary" data-action="print">${ui.print}</button>
-        <button class="secondary" data-action="retry-log">${ui.tryAgain}</button>
-        <button class="ghost" data-action="go" data-path="">${sim.backHome}</button>
-      </div>
-    `;
-  }
-
-  return `
-    <p class="eyebrow">${sim.log}</p>
-    <h1>${ui.individualTitle}</h1>
-    <p class="lede">${ui.individualLede}</p>
-
-    <div class="phone-app bank-app">
-      <div class="app-bar">
-        <span class="app-title">${sim.bankTitle}</span>
-        <span class="app-sub">${sim.bankAccount}</span>
-      </div>
-      <div class="balance">
-        <span>${sim.bankBalance}</span>
-        <strong>€12,340.00</strong>
-      </div>
-      <div class="tx-row danger">
-        <span>${esc(bank.date)} ${esc(bank.time)}</span>
-        <span>${sim.bankTransaction}</span>
-        <strong>−${esc(bank.amount)}</strong>
-      </div>
-      <p><strong>${ui.recipient}:</strong> ${esc(bank.recipient)}</p>
-      <p><strong>${ui.status}:</strong> ${esc(bank.status)}</p>
-      <p class="warning">${esc(sim.bankWarning)}</p>
-    </div>
-
-    <div class="notice">${ui.beforeYouWrite}</div>
-    <div class="notice" style="background:#fffbeb;border-color:#fde68a;color:#78350f"><strong>${sim.legalTitle}</strong><p style="margin:.3rem 0 0">${sim.legalNotice}</p></div>
-
-    <form id="individual-log-form" novalidate>
-      ${logFields("individual")}
-      <button class="primary" type="submit">${ui.submitLog}</button>
-    </form>
   `;
 }
 
 /* ---------- Rendering ---------- */
 
-function render() {
-  const app = $("#app");
-  const route = readRoute();
+function stopTicker() {
+  if (ticker) {
+    clearInterval(ticker);
+    ticker = null;
+  }
+}
 
-  if (route.name === "scenario") {
+function startTicker() {
+  const el = $("[data-timer]");
+  if (!el) return;
+  let left = 30;
+  el.textContent = "00:30";
+  ticker = setInterval(() => {
+    left -= 1;
+    el.textContent = `00:${String(Math.max(left, 0)).padStart(2, "0")}`;
+    if (left <= 0) {
+      stopTicker();
+      const wrap = el.closest(".timer");
+      if (wrap) wrap.classList.add("up");
+      const label = wrap && wrap.querySelector("[data-timer-label]");
+      if (label) label.textContent = c().g1.timeUp;
+    }
+  }, 1000);
+}
+
+function animateMeters() {
+  const fills = document.querySelectorAll("[data-meter-fill]");
+  if (!fills.length) return;
+  requestAnimationFrame(() => {
+    fills.forEach((fill) => {
+      fill.style.width = `${fill.dataset.meterFill}%`;
+    });
+  });
+}
+
+function render() {
+  stopTicker();
+  const route = readRoute();
+  const app = $("#app");
+
+  if (route.name === "game") {
     const key = `${route.mode}:${route.id}`;
     if (key !== routeKey) {
-      resetScenario(route.id, route.mode);
+      resetGame(route.id, route.mode);
       routeKey = key;
     }
   } else {
-    if (route.name === "log" && routeKey !== "log") resetLog();
     routeKey = route.name;
   }
 
   syncChrome();
 
-  if (route.name === "home") app.innerHTML = homeView();
-  else if (route.name === "group") app.innerHTML = groupView();
-  else if (route.name === "demo") app.innerHTML = demoView();
-  else if (route.name === "log") app.innerHTML = individualLogView();
-  else app.innerHTML = scenarioView();
+  if (route.name === "home") {
+    app.innerHTML = homeView();
+  } else if (route.name === "demo") {
+    app.innerHTML = demoView();
+  } else if (state.game === "game1") {
+    app.innerHTML =
+      state.g1.phase === "intro"
+        ? g1IntroView()
+        : state.g1.phase === "debrief"
+        ? g1DebriefView()
+        : g1StageView();
+    if (state.g1.phase === "play" && !state.g1.answers[state.g1.i]) startTicker();
+  } else if (state.game === "game2") {
+    app.innerHTML = state.g2.started ? g2DeskView() : g2IntroView();
+  } else {
+    app.innerHTML = homeView();
+  }
 
-  document.body.classList.toggle(
-    "presenter",
-    route.name === "scenario" && state.mode === "presenter"
-  );
+  document.body.classList.toggle("presenter", route.name === "game" && state.mode === "presenter");
+  animateMeters();
   app.focus({ preventScroll: true });
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
@@ -1424,7 +1283,7 @@ document.addEventListener("click", (event) => {
   const nav = event.target.closest("[data-nav]");
   if (nav) {
     event.preventDefault();
-    navigate(nav.dataset.nav === "home" ? "" : nav.dataset.nav);
+    navigate(nav.dataset.nav);
     return;
   }
 
@@ -1435,67 +1294,6 @@ document.addEventListener("click", (event) => {
 
   if (action === "go") {
     navigate(button.dataset.path || "");
-  } else if (action === "desk-open") {
-    const target = button.dataset.target;
-    state.desk.error = null;
-    if (target === "mail") {
-      doAction("open_mail");
-      state.desk.modal = "mail";
-    } else if (target === "document") {
-      state.desk.doc = button.dataset.doc;
-      state.desk.modal = "document";
-    } else if (target === "beneficiaries" || target === "finance") {
-      state.desk.doc = target;
-      state.desk.modal = "document";
-    } else {
-      state.desk.modal = target;
-    }
-    render();
-  } else if (action === "desk-close") {
-    if (
-      event.target.closest(".desk-modal-close") ||
-      event.target.classList.contains("desk-modal-backdrop")
-    ) {
-      state.desk.modal = null;
-      state.desk.doc = null;
-      state.desk.error = null;
-      render();
-    }
-  } else if (action === "desk-action") {
-    const id = button.dataset.id;
-    if (doAction(id)) {
-      if (id === "open_email") state.desk.modal = "email";
-      else if (id === "report_email") state.desk.modal = "reported";
-      else if (id === "click_link") state.desk.modal = "fakeLogin";
-      else if (id === "delete_email") state.desk.modal = "deleted";
-      else if (id === "disconnect")
-        state.desk.modal = state.desk.modal === "ransom" ? "ransomResult" : "contained";
-      else if (id === "pay_ransom" || id === "restart") state.desk.modal = "ransomResult";
-      else if (id.startsWith("call_")) state.desk.modal = "phone";
-    }
-    render();
-  } else if (action === "desk-message-template") {
-    const field = $("#desk-message");
-    if (field) field.value = c().sim.templateText;
-  } else if (action === "desk-message-send") {
-    const value = button.dataset.value;
-    if (value === "false") {
-      doAction("false_message");
-      state.desk.modal = "debrief";
-      state.desk.error = null;
-    } else {
-      const message = $("#desk-message")?.value.trim() || "";
-      if (!message) {
-        state.desk.error = "message";
-        render();
-        return;
-      }
-      state.message = message;
-      doAction("message");
-      state.desk.modal = "debrief";
-      state.desk.error = null;
-    }
-    render();
   } else if (action === "lang") {
     const next = button.dataset.lang;
     if (CONTENT[next]) {
@@ -1507,109 +1305,72 @@ document.addEventListener("click", (event) => {
     const text = button.dataset.copy || "";
     if (navigator.clipboard) {
       navigator.clipboard.writeText(text).then(() => {
-        button.textContent = c().sim.copied;
+        button.textContent = c().common.copied;
         setTimeout(() => {
-          button.textContent = c().sim.copy;
+          button.textContent = c().common.copy;
         }, 1200);
       });
     }
-  } else if (action === "screen") {
-    state.screen = button.dataset.screen;
+  } else if (action === "g1-start") {
+    state.g1.phase = "play";
     render();
-  } else if (action === "open-email") {
-    state.screen = "email";
+  } else if (action === "g1-choose") {
+    if (state.g1.answers[state.g1.i]) return;
+    state.g1.answers[state.g1.i] = button.dataset.id;
+    stopTicker();
     render();
-  } else if (action === "email-open") {
-    state.screen = "fakeLogin";
-    render();
-  } else if (action === "email-report") {
-    state.screen = "reported";
-    render();
-  } else if (action === "email-delete") {
-    state.screen = "deleted";
-    render();
-  } else if (action === "to-ransom") {
-    state.screen = "ransom";
-    render();
-  } else if (action === "to-contain") {
-    state.screen = "contain";
-    render();
-  } else if (action === "ransom") {
-    state.ransomAction = button.dataset.value;
-    state.screen = "ransomResult";
-    render();
-  } else if (action === "contain-toggle") {
-    const value = button.dataset.value;
-    state.containActions = state.containActions.includes(value)
-      ? state.containActions.filter((item) => item !== value)
-      : [...state.containActions, value];
-    render();
-  } else if (action === "to-contacts") {
-    state.screen = "contacts";
-    render();
-  } else if (action === "call-contact") {
-    const id = button.dataset.id;
-    state.contacts = state.contacts.includes(id)
-      ? state.contacts.filter((item) => item !== id)
-      : [...state.contacts, id];
-    render();
-  } else if (action === "to-log") {
-    state.screen = "log";
-    render();
-  } else if (action === "message-template") {
-    const field = $("#message-text");
-    if (field) field.value = c().sim.templateText;
-  } else if (action === "send-message") {
-    state.message = $("#message-text")?.value || "";
-    state.screen = "debrief";
-    render();
-  } else if (action === "replay") {
-    resetScenario(state.scenarioId, state.mode);
-    render();
-  } else if (action === "laptop") {
-    state.laptopAction = button.dataset.value;
-    state.screen = "laptopResult";
-    render();
-  } else if (action === "to-contacts-laptop") {
-    state.screen = "contacts";
-    render();
-  } else if (action === "print") {
-    window.print();
-  } else if (action === "retry-log") {
-    resetLog();
-    render();
-  }
-});
-
-document.addEventListener("submit", (event) => {
-  if (event.target.id === "desk-log-form") {
-    event.preventDefault();
-    const log = readLog("desk");
-    state.log = log;
-    const complete = Object.values(log).every((value) => value.trim().length > 0);
-    if (!complete) {
-      state.desk.error = "log";
-      render();
-      return;
+  } else if (action === "g1-next") {
+    if (state.g1.i + 1 < c().g1.stages.length) {
+      state.g1.i += 1;
+    } else {
+      state.g1.phase = "debrief";
     }
-    doAction("log");
-    state.desk.modal = "debrief";
-    state.desk.error = null;
     render();
-    return;
-  }
-
-  if (event.target.id === "scenario-log-form") {
-    event.preventDefault();
-    state.log = readLog("scenario");
-    state.screen = "message";
+  } else if (action === "g1-replay") {
+    state.g1 = { phase: "intro", i: 0, answers: [] };
     render();
-  }
-
-  if (event.target.id === "individual-log-form") {
-    event.preventDefault();
-    state.log = readLog("individual");
-    state.logResult = evaluateLog(state.log);
+  } else if (action === "g2-start") {
+    state.g2.started = true;
+    render();
+  } else if (action === "g2-open") {
+    if (button.dataset.task) state.g2.task = button.dataset.task;
+    const target = button.dataset.target;
+    if (["mail", "signin", "bank", "phone", "worksheet", "note"].includes(target)) {
+      state.g2.seen[target] = true;
+    }
+    state.g2.modal = target;
+    render();
+  } else if (action === "g2-close") {
+    const closing =
+      event.target.classList.contains("desk-modal-backdrop") ||
+      event.target.closest(".desk-modal-close");
+    if (closing) {
+      state.g2.modal = null;
+      render();
+    }
+  } else if (action === "g2-task") {
+    state.g2.task = button.dataset.task;
+    render();
+  } else if (action === "g2-pick") {
+    const id = button.dataset.id;
+    state.g2.picked = state.g2.picked.includes(id)
+      ? state.g2.picked.filter((item) => item !== id)
+      : [...state.g2.picked, id];
+    state.g2.checked = false;
+    render();
+  } else if (action === "g2-check") {
+    state.g2.checked = true;
+    render();
+  } else if (action === "g2-reset") {
+    state.g2.picked = [];
+    state.g2.checked = false;
+    render();
+  } else if (action === "g2-reveal") {
+    const task = button.dataset.task;
+    state.g2.revealed[task] = !state.g2.revealed[task];
+    render();
+  } else if (action === "g2-restart") {
+    state.g2 = { started: true, modal: null, task: "a", picked: [], checked: false, revealed: {}, seen: {} };
     render();
   }
 });

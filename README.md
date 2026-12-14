@@ -1,28 +1,31 @@
 # 9:14 — The First Hour
 
-A phone-first, bilingual (EN/FR) incident-response game for NGO training.
+A phone-first, bilingual (EN/FR) incident-response app for NGO training.
 
-- **Group game:** two scenarios — clicked phishing link, stolen laptop.
-- **Scenario A is a point-and-click desk:** laptop, clickable papers, phone, incident log. **Scenario B** is a stolen-device/files screen.
-- **Individual game:** fraudulent bank transaction, with a four-field log sheet
-  (name, time, description, affected).
-- **Presenter mode** and **player mode** share the same content.
-- **No questionnaire:** the app shows simulations of familiar app screens (mail, bank login, phone, messages); the presenter asks the questions and the room decides orally.
-- **Score & control:** a decision tree scores recognition, containment, calls, record and communication, then shows the path and the missed branches.
-- Scenario A includes a **fake bank login screen imitation**, shown only after a wrong click, to make the consequence tangible.
-- **No account, no backend, no data stored.** Everything runs in the browser.
-- **Legal clocks:** GDPR/CNPD 72 h; NIS2 24 h / 72 h / 1 month only if in scope; CIRCL ASAP. See [`docs/LEGAL-5-STEPS.md`](docs/LEGAL-5-STEPS.md).
+**Two games, no questionnaire, no account, no backend:**
+
+| Game | Format | Screen |
+|---|---|---|
+| **#1 — The Malicious Attachment** | First-hour triage. Five decision points, 30 seconds each, a live Trust & Safety meter (beneficiary privacy, grant money, systems online). Each decision is a **mini point-and-click scene** — a desk with the infected laptop, a ransom screen, the office phone and calendar, paper log slips, a corkboard — where the room clicks the object that matches its choice. Decision tree and debrief. | Presenter mode on the projector, player mode by QR code. |
+| **#2 — The Compromised Treasurer Email** | Hands-on workshop. A simulated admin desk gives the facts (mailbox, M365 sign-in alert, bank, phone, sticky note). The three tasks are written **on paper**: log row (A), escalation contacts (B), donor holding statement (C). | Presenter mode on the projector, player mode by QR code. |
+
+**Game #2 has no form on purpose.** The log sheet is handwritten on the printed
+worksheet, so the app only presents the evidence, checks the contact selection and
+reveals the model answers. Nothing is typed, nothing is stored.
 
 ## Direct URLs for QR codes
 
-- `/#/phishing` — Scenario A, player mode
-- `/#/presenter/phishing` — Scenario A, presenter mode
-- `/#/laptop` — Scenario B, player mode
-- `/#/presenter/laptop` — Scenario B, presenter mode
-- `/#/log` — individual log sheet
-- `/#/demo` — all links with copy buttons
+| Screen | URL |
+|---|---|
+| Game #1 — player | `/#/game1` |
+| Game #1 — presenter | `/#/presenter/game1` |
+| Game #2 — player | `/#/game2` |
+| Game #2 — presenter | `/#/presenter/game2` |
+| All links with copy buttons | `/#/demo` |
 
-Use these URLs to generate the QR codes for the slides.
+Legacy links still open the matching game: `/#/phishing` and `/#/presenter/phishing`
+open Game #1, `/#/laptop`, `/#/presenter/laptop` and `/#/log` open Game #2. Regenerate
+the QR codes on the slides with the new URLs.
 
 ## Local preview
 
@@ -61,7 +64,7 @@ Then proxy `https://game.yourdomain.org` to `http://127.0.0.1:8080`.
 ### QR code
 
 ```bash
-qrencode -o qr.png "https://game.yourdomain.org"
+qrencode -o qr.png "https://game.yourdomain.org/#/presenter/game1"
 ```
 
 ## Structure
@@ -69,9 +72,9 @@ qrencode -o qr.png "https://game.yourdomain.org"
 ```text
 public/
   index.html      entry point
-  styles.css      mobile-first styles + print sheet
-  content.js      all EN/FR content
-  app.js          game logic and views
+  styles.css      mobile-first styles, desk, meters, print
+  content.js      all EN/FR content (both games)
+  app.js          routing, timer, meters, desk and task logic
 Dockerfile        static Nginx image
 nginx.conf        static server config
 docker-compose.yml
@@ -80,30 +83,20 @@ Caddyfile
 
 ## Edit the content
 
-- **Translations and scenarios:** `public/content.js` (`en` and `fr` objects).
-- **Logic, scoring, views:** `public/app.js`.
-- **Look and print layout:** `public/styles.css`.
+- **Translations, scenarios, options and model answers:** `public/content.js`
+  (`en` and `fr` objects share the same keys).
+- **Logic:** `public/app.js` — Game #1 scores `points` and applies `impact` to the
+  three meters; Game #2 lists `contacts` with `need: "yes" | "later" | "no"`.
+- **Look:** `public/styles.css`.
 
-The log sheet is printable from the individual game result screen
-(“Print / save as PDF”).
-
-## GitHub Actions
-
-- **CI** (`.github/workflows/ci.yml`): checks the JavaScript and builds the Docker image.
-- **Deploy** (`.github/workflows/deploy.yml`): on push to `main`, SSH to the VPS, pulls the repo and runs `docker compose up -d --build`.
-
-Secrets to add in GitHub → Settings → Secrets and variables → Actions:
-
-| Secret | Example |
-|---|---|
-| `VPS_HOST` | `203.0.113.10` |
-| `VPS_USER` | `deploy` |
-| `VPS_SSH_KEY` | private key with access to the VPS |
-| `VPS_PORT` | `22` (optional) |
-| `VPS_APP_DIR` | `/opt/ngo-first-hour` |
-| `GAME_DOMAIN` | `game.yourdomain.org` |
-
-The VPS must have the repository cloned at `VPS_APP_DIR`, with Docker and Compose installed.
+Game #1 lives in `g1`: `stages[]` (5 × `frame` + `options[]`), `debrief`. Each
+stage has a `frame` (`kind`, `title`, `sub`, `body`); `kind` selects the mini
+**point-and-click scene** (`mail`, `ransom`, `phone`, `log`, `board`). Each option
+carries `icon`, `short` and `where`, and the four options (ids `a`–`d`) are pinned
+to a spot in the scene by `hot(stage, id, x, y)` in `app.js`. `label` stays the full
+sentence used in feedback and in the debrief.
+Game #2 lives in `g2`: `mail`, `signin`, `bank`, `phone`, `sticky`, `wall`, `badges`,
+`subs`, `tasks.a/b/c`, `contacts[]`, `debrief`.
 
 ## Data
 
